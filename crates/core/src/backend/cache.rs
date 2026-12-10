@@ -176,7 +176,23 @@ impl ReadBackend for CachedBackend {
             // read full file, save to cache and return partial content
             match self.be.read_full(tpe, id) {
                 Ok(data) => {
-                    let range = offset as usize..(offset + length) as usize;
+                    // Cast to usize before adding: `offset + length` in u32 would wrap
+                    // on corrupt index values (silent wrong slice instead of an error).
+                    let range = offset as usize..(offset as usize + length as usize);
+                    if range.end > data.len() {
+                        // The file is shorter than the index expects (torn write /
+                        // truncation). Return a clean error instead of panicking on
+                        // the slice below.
+                        return Err(
+                            RusticError::new(
+                                ErrorKind::InputOutput,
+                                "The file is shorter than the requested range — it may be truncated or corrupted.",
+                            )
+                            .attach_context("path", self.be.warmup_path(tpe, id))
+                            .attach_context("file_length", data.len().to_string())
+                            .attach_context("requested_range_end", range.end.to_string())
+                        );
+                    }
                     if let Err(err) = self.cache.write_bytes(tpe, id, &data.clone().into()) {
                         warn!(
                             "Error in cache backend writing {tpe:?},{id}: {}",
@@ -656,5 +672,137 @@ impl Cache {
         })?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use rstest::rstest;
+    use tempfile::tempdir;
+
+    use crate::{
+        backend::{BytesList, FileType, ReadBackend, WriteBackend},
+        error::RusticResult,
+        id::Id,
+        repofile::configfile::RepositoryId,
+    };
+
+    use super::{CachedBackend, Cache};
+
+    /// Minimal backend serving one short "pack" — simulates a torn/truncated file.
+    struct ShortPackBackend {
+        data: Bytes,
+    }
+
+    impl ReadBackend for ShortPackBackend {
+        fn location(&self) -> String {
+            "mock-short-pack".to_string()
+        }
+        fn list_with_size(&self, _tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
+            Ok(vec![])
+        }
+        fn read_full(&self, _tpe: FileType, _id: &Id) -> RusticResult<Bytes> {
+            Ok(self.data.clone())
+        }
+        fn read_partial(
+            &self,
+            _tpe: FileType,
+            _id: &Id,
+            _cacheable: bool,
+            _offset: u32,
+            _length: u32,
+        ) -> RusticResult<Bytes> {
+            unimplemented!()
+        }
+        fn warmup_path(&self, _tpe: FileType, _id: &Id) -> String {
+            "mock-short-pack".to_string()
+        }
+    }
+
+    impl WriteBackend for ShortPackBackend {
+        fn write_bytes(
+            &self,
+            _tpe: FileType,
+            _id: &Id,
+            _cacheable: bool,
+            _content: BytesList,
+        ) -> RusticResult<()> {
+            unimplemented!()
+        }
+        fn remove(&self, _tpe: FileType, _id: &Id, _cacheable: bool) -> RusticResult<()> {
+            unimplemented!()
+        }
+    }
+
+    #[rstest]
+    fn test_read_partial_short_file() {
+        let tmp = tempdir().unwrap();
+        let cache = Cache::new(
+            RepositoryId::from(Id::random()),
+            Some(tmp.path().to_path_buf()),
+        )
+        .unwrap();
+        let be = CachedBackend::new_cache(
+            Arc::new(ShortPackBackend {
+                data: Bytes::from_static(b"0123456789"),
+            }),
+            cache,
+        );
+        let id = Id::random();
+
+        // A file shorter than the requested range (torn/truncated pack) must
+        // produce a clean error instead of panicking on the slice.
+        let err = be.read_partial(FileType::Pack, &id, true, 0, 100).unwrap_err();
+        assert!(err.to_string().contains("shorter"), "unexpected error: {err}");
+
+        // A range fitting the file is still served.
+        let ok = be.read_partial(FileType::Pack, &id, true, 2, 5).unwrap();
+        assert_eq!(ok, Bytes::from_static(b"23456"));
+    }
+
+    /// Boundary cases for the read_partial bounds check, each on a FRESH cache
+    /// (fresh tempdir + backend + id) so every case exercises the cache-MISS
+    /// path — the bounds-checked one — rather than the cache-hit path (which is
+    /// safe via `read_exact`). Verifies the check does not over-reject valid
+    /// boundary reads and rejects every past-EOF range with the clean error.
+    #[rstest]
+    fn test_read_partial_boundary_cases() {
+        // (description, offset, length, expect_ok)
+        let cases: &[(&str, u32, u32, bool)] = &[
+            ("exact full range (end == len)", 0, 10, true),
+            ("empty range in-file", 5, 0, true),
+            ("empty range at EOF (end == len)", 10, 0, true),
+            ("range past EOF, in-file start", 8, 5, false),
+            ("offset fully past EOF", 20, 5, false),
+            ("OOB range (torn pack)", 0, 100, false),
+        ];
+        for (desc, offset, length, expect_ok) in cases {
+            let tmp = tempdir().unwrap();
+            let cache = Cache::new(
+                RepositoryId::from(Id::random()),
+                Some(tmp.path().to_path_buf()),
+            )
+            .unwrap();
+            let be = CachedBackend::new_cache(
+                Arc::new(ShortPackBackend {
+                    data: Bytes::from_static(b"0123456789"),
+                }),
+                cache,
+            );
+            let id = Id::random();
+            let res = be.read_partial(FileType::Pack, &id, true, *offset, *length);
+            if *expect_ok {
+                assert!(res.is_ok(), "{desc}: expected Ok, got {res:?}");
+            } else {
+                let msg = res.unwrap_err().to_string();
+                assert!(
+                    msg.contains("shorter"),
+                    "{desc}: expected the bounds-check error, got: {msg}"
+                );
+            }
+        }
     }
 }
