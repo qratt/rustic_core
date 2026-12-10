@@ -70,20 +70,42 @@ pub(crate) fn repair_index<S: Open>(
     p.finish();
 
     let pack_read_header = checker.into_pack_to_read();
-    repo.warm_up_wait(pack_read_header.iter().map(|(id, _, _)| *id))?;
+    repo.warm_up_wait(pack_read_header.iter().map(|(id, _, _, _)| *id))?;
 
     let indexer = Indexer::new(be.clone()).into_shared();
     let p = repo.progress_counter("reading pack headers");
 
     p.set_length(pack_read_header.len());
-    for (id, size_hint, packsize) in pack_read_header {
+    for (id, size_hint, packsize, original) in pack_read_header {
         debug!("reading pack {id}...");
         match PackHeader::from_file(be, id, size_hint, packsize) {
             Err(err) => {
-                warn!(
-                    "error reading pack {id} (-> removing from index): {}",
-                    err.display_log()
-                );
+                match original {
+                    // Sizes match but the header is unreadable: dormant header damage —
+                    // the payload is likely intact and the header is redundant for normal
+                    // operations. Keep the index entry instead of dropping it (dropping
+                    // turns a fully recoverable repo into exit-0 loss under --read-all).
+                    // Verify integrity with 'check --read-data'.
+                    Some(orig) => {
+                        if dry_run {
+                            info!(
+                                "would have kept index entry for pack {id} (header unreadable, sizes match)"
+                            );
+                        } else {
+                            warn!(
+                                "error reading pack {id} header (-> keeping index entry, sizes match): {}",
+                                err.display_log()
+                            );
+                            indexer.write().unwrap().add(orig)?;
+                        }
+                    }
+                    None => {
+                        warn!(
+                            "error reading pack {id} (-> removing from index): {}",
+                            err.display_log()
+                        );
+                    }
+                }
             }
             Ok(header) => {
                 let pack = IndexPack {
@@ -107,7 +129,7 @@ pub(crate) fn repair_index<S: Open>(
 
 struct PackChecker {
     packs: HashMap<PackId, u32>,
-    packs_to_read: Vec<(PackId, Option<u32>, u32)>,
+    packs_to_read: Vec<(PackId, Option<u32>, u32, Option<IndexPack>)>,
 }
 
 impl PackChecker {
@@ -152,6 +174,15 @@ impl PackChecker {
                             id,
                             Some(PackHeaderRef::from_index_pack(&p).size()),
                             size,
+                            // Keep the original entry for the "header unreadable but sizes
+                            // match" case (dormant header damage): dropping it would turn a
+                            // fully recoverable repo into loss under --read-all. None when
+                            // sizes mismatch (torn pack — the entry must go).
+                            if index_size == size {
+                                Some(p.clone())
+                            } else {
+                                None
+                            },
                         ));
                         changed = true;
                     } else {
@@ -163,10 +194,10 @@ impl PackChecker {
         (new_index, changed)
     }
 
-    fn into_pack_to_read(mut self) -> Vec<(PackId, Option<u32>, u32)> {
+    fn into_pack_to_read(mut self) -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> {
         // add packs which are listed but not contained in the index
         self.packs_to_read
-            .extend(self.packs.into_iter().map(|(id, size)| (id, None, size)));
+            .extend(self.packs.into_iter().map(|(id, size)| (id, None, size, None)));
         self.packs_to_read
     }
 }
@@ -185,7 +216,7 @@ pub(crate) fn index_checked_from_collector<S: Open>(
     p.finish();
 
     let pack_read_header = checker.into_pack_to_read();
-    repo.warm_up_wait(pack_read_header.iter().map(|(id, _, _)| *id))?;
+    repo.warm_up_wait(pack_read_header.iter().map(|(id, _, _, _)| *id))?;
 
     let p = repo.progress_counter("reading pack headers");
 
@@ -193,7 +224,7 @@ pub(crate) fn index_checked_from_collector<S: Open>(
 
     let index_packs: Vec<_> = pack_read_header
         .into_iter()
-        .map(|(id, size_hint, packsize)| {
+        .map(|(id, size_hint, packsize, _original)| {
             debug!("reading pack {id}...");
             let pack = IndexPack {
                 id,
