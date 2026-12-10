@@ -76,6 +76,7 @@ pub(crate) fn repair_index<S: Open>(
     let p = repo.progress_counter("reading pack headers");
 
     p.set_length(pack_read_header.len());
+    let mut dropped_headers: Vec<PackId> = Vec::new();
     for (id, size_hint, packsize) in pack_read_header {
         debug!("reading pack {id}...");
         match PackHeader::from_file(be, id, size_hint, packsize) {
@@ -84,6 +85,7 @@ pub(crate) fn repair_index<S: Open>(
                     "error reading pack {id} (-> removing from index): {}",
                     err.display_log()
                 );
+                dropped_headers.push(id);
             }
             Ok(header) => {
                 let pack = IndexPack {
@@ -101,6 +103,20 @@ pub(crate) fn repair_index<S: Open>(
     }
     indexer.write().unwrap().finalize()?;
     p.finish();
+
+    if !dry_run && !dropped_headers.is_empty() {
+        let mut ids: Vec<String> = dropped_headers.iter().map(ToString::to_string).collect();
+        let total = ids.len();
+        ids.truncate(10);
+        warn!(
+            "repair index dropped {total} pack(s) with unreadable headers from the index; \
+             snapshots or trees referencing them are now unreachable (check/restore will fail \
+             with 'blob ... is missing in index'). If the pack payloads are intact, copying to \
+             a fresh repository ('rustic copy') recovers the data. Dropped: {}{}",
+            ids.join(", "),
+            if total > 10 { format!(" (showing 10 of {total})") } else { String::new() }
+        );
+    }
 
     Ok(())
 }
