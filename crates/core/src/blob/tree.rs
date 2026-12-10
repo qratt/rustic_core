@@ -677,10 +677,30 @@ impl TreeStreamerOnce {
             let out_tx = out_tx.clone();
             loaders.push(std::thread::spawn(move || {
                 for (path, id, count) in in_rx {
-                    if out_tx
-                        .send(Tree::from_backend(&be, &index, id).map(|tree| (path, tree, count)))
-                        .is_err()
-                    {
+                    // Catch panics and deliver them through the channel as errors:
+                    // an uncaught panic would drop this loader's sender while the
+                    // other loaders keep theirs alive, deadlocking the consumer in
+                    // `next()` forever (it waits for a result that never arrives,
+                    // and the channel never reports Disconnected).
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        Tree::from_backend(&be, &index, id).map(|tree| (path, tree, count))
+                    }));
+                    let send_result = match result {
+                        Ok(item) => out_tx.send(item),
+                        Err(panic) => {
+                            let msg = panic
+                                .downcast_ref::<&str>()
+                                .map(|s| (*s).to_string())
+                                .or_else(|| panic.downcast_ref::<String>().cloned())
+                                .unwrap_or_else(|| "unknown panic".to_string());
+                            out_tx.send(Err(
+                                RusticError::new(ErrorKind::Internal, "Tree loader thread panicked.")
+                                    .attach_context("tree_id", id.to_string())
+                                    .attach_context("panic", msg)
+                            ))
+                        }
+                    };
+                    if send_result.is_err() {
                         break;
                     }
                 }
