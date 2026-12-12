@@ -37,6 +37,7 @@ mod integration {
     mod repair_snapshots;
     mod restore;
     mod rewrite;
+    mod snapshot_latest_unreadable;
     mod snapshots;
     mod vfs;
     use super::*;
