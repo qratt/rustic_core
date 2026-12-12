@@ -1319,7 +1319,7 @@ mod tests {
             MockBackend,
             decrypt::{DecryptBackend, DecryptWriteBackend},
         },
-        crypto::{CryptoKey, aespoly1305::Key},
+        crypto::{CryptoKey, aespoly1305::Key, hasher::hash},
         progress::NoProgress,
     };
     use anyhow::Result;
@@ -1391,14 +1391,16 @@ mod tests {
         ));
     }
 
-    fn fake_snapshot_file_with_id_time(
-        id_time_vec: Vec<(Id, ZonedDateTime)>,
-        key: &Key,
-    ) -> HashMap<Id, Bytes> {
+    fn fake_snapshots(key: &Key, times: Vec<ZonedDateTime>) -> (HashMap<Id, Bytes>, Vec<Id>) {
         let mut res = HashMap::new();
-        for (id, time) in id_time_vec {
+        let mut ids = Vec::with_capacity(times.len());
+        for time in times {
+            // The id is not stored in the JSON (as in the real save path:
+            // `save_snapshots` nulls it and `skip_serializing_if` drops it). A
+            // stored file's id is the hash of its bytes (`hash_write_full`), so
+            // the fixture must honor the same content-addressing invariant that
+            // `DecryptBackend::read_full` enforces.
             let snapshot_file = SnapshotFile {
-                id: SnapshotId(id),
                 time,
                 ..Default::default()
             };
@@ -1406,45 +1408,32 @@ mod tests {
                 key.encrypt_data(serde_json::to_string(&snapshot_file).unwrap().as_bytes())
                     .unwrap(),
             );
+            let id = hash(&encrypted);
+            ids.push(id);
             let _ = res.insert(id, encrypted);
         }
-        res
+        (res, ids)
     }
 
     fn setup_mock_backend() -> (DecryptBackend<Key>, [Id; 3]) {
         let key = Key::new();
 
-        let id1 = Id::from_str("0011223344556677001122334455667700112233445566770000000000000001")
-            .unwrap();
-        let id2 = Id::from_str("0021223344556677001122334455667700112233445566770000000000000002")
-            .unwrap();
-        let id3 = Id::from_str("0031223344556677001122334455667700112233445566770000000000000003")
-            .unwrap();
-
-        let snapshot_files = fake_snapshot_file_with_id_time(
-            vec![
-                (
-                    id1,
-                    Timestamp::from_second(1_752_483_600)
-                        .unwrap()
-                        .to_zoned_datetime(TimeZone::UTC),
-                ),
-                (
-                    id2,
-                    Timestamp::from_second(1_752_483_700)
-                        .unwrap()
-                        .to_zoned_datetime(TimeZone::UTC),
-                ),
-                // this is the latest
-                (
-                    id3,
-                    Timestamp::from_second(1_752_483_800)
-                        .unwrap()
-                        .to_zoned_datetime(TimeZone::UTC),
-                ),
-            ],
+        let (snapshot_files, ids) = fake_snapshots(
             &key,
+            vec![
+                Timestamp::from_second(1_752_483_600)
+                    .unwrap()
+                    .to_zoned_datetime(TimeZone::UTC),
+                Timestamp::from_second(1_752_483_700)
+                    .unwrap()
+                    .to_zoned_datetime(TimeZone::UTC),
+                // this is the latest
+                Timestamp::from_second(1_752_483_800)
+                    .unwrap()
+                    .to_zoned_datetime(TimeZone::UTC),
+            ],
         );
+        let [id1, id2, id3]: [Id; 3] = ids.try_into().unwrap();
         let mut back = MockBackend::new();
         let _ = back.expect_list_with_size().returning(move |_| {
             // unordered ids
@@ -1489,6 +1478,7 @@ mod tests {
     fn test_snapshot_file_from_str() {
         let p = Progress::new(NoProgress);
         let (be, [id1, id2, id3]) = setup_mock_backend();
+        let h3 = id3.to_hex();
 
         let latest = SnapshotFile::from_str(&be, "latest", |_sn| true, &p).unwrap();
         assert_eq!(latest.id, SnapshotId(id3));
@@ -1496,16 +1486,10 @@ mod tests {
         let latest_n0 = SnapshotFile::from_str(&be, "latest~0", |_sn| true, &p).unwrap();
         assert_eq!(latest_n0, latest);
 
-        let snap_id3 = SnapshotFile::from_str(
-            &be,
-            "0031223344556677001122334455667700112233445566770000000000000003",
-            |_sn| true,
-            &p,
-        )
-        .unwrap();
+        let snap_id3 = SnapshotFile::from_str(&be, h3.as_str(), |_sn| true, &p).unwrap();
         assert_eq!(latest, snap_id3);
 
-        let snap_id3 = SnapshotFile::from_str(&be, "003", |_sn| true, &p).unwrap();
+        let snap_id3 = SnapshotFile::from_str(&be, &h3.as_str()[..8], |_sn| true, &p).unwrap();
         assert_eq!(latest, snap_id3);
 
         let latest_n1 = SnapshotFile::from_str(&be, "latest~1", |_sn| true, &p).unwrap();
@@ -1536,15 +1520,12 @@ mod tests {
     fn test_snapshot_file_from_strs() {
         let p = Progress::new(NoProgress);
         let (be, [id1, id2, id3]) = setup_mock_backend();
+        let (h1, h2, h3) = (id1.to_hex(), id2.to_hex(), id3.to_hex());
 
         // all kind of requests mixed
         let snaps = SnapshotFile::from_strs(
             &be,
-            &[
-                "latest~2",
-                "002",
-                "0031223344556677001122334455667700112233445566770000000000000003",
-            ],
+            &["latest~2", &h2.as_str()[..8], h3.as_str()],
             |_sn| true,
             &p,
         )
@@ -1555,11 +1536,7 @@ mod tests {
         // all kind of requests mixed, with duplicates
         let snaps = SnapshotFile::from_strs(
             &be,
-            &[
-                "0021223344556677001122334455667700112233445566770000000000000002",
-                "latest~1",
-                "001",
-            ],
+            &[h2.as_str(), "latest~1", &h1.as_str()[..8]],
             |_sn| true,
             &p,
         )
@@ -1573,7 +1550,8 @@ mod tests {
         assert_eq!(ids, vec![id3, id2]);
 
         // not enough latest snapshots
-        let latest_n3 = SnapshotFile::from_strs(&be, &["003", "latest~3"], |_sn| true, &p);
+        let latest_n3 =
+            SnapshotFile::from_strs(&be, &[&h3.as_str()[..8], "latest~3"], |_sn| true, &p);
         let latest_n3_err = latest_n3.unwrap_err().to_string();
         let expected = "No snapshots found for latest~3.";
         assert!(
@@ -1584,10 +1562,7 @@ mod tests {
         // only (parts of) ids
         let snaps = SnapshotFile::from_strs(
             &be,
-            &[
-                "0031223344556677001122334455667700112233445566770000000000000003",
-                "001",
-            ],
+            &[h3.as_str(), &h1.as_str()[..8]],
             |_sn| true,
             &p,
         )
@@ -1598,11 +1573,7 @@ mod tests {
         // only full ids
         let snaps = SnapshotFile::from_strs(
             &be,
-            &[
-                "0031223344556677001122334455667700112233445566770000000000000003",
-                "0011223344556677001122334455667700112233445566770000000000000001",
-                "0031223344556677001122334455667700112233445566770000000000000003",
-            ],
+            &[h3.as_str(), h1.as_str(), h3.as_str()],
             |_sn| true,
             &p,
         )

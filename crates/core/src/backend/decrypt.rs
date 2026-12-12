@@ -644,7 +644,23 @@ impl<C: CryptoKey> ReadBackend for DecryptBackend<C> {
     }
 
     fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
-        self.be.read_full(tpe, id)
+        let data = self.be.read_full(tpe, id)?;
+        // Content-addressed metadata: verify the stored bytes match the id. The id
+        // is the hash of the stored (encrypted) bytes (`hash_write_full`), so a
+        // substituted/rolled-back file - valid content of a different id - is
+        // detectable here, before decryption. Without this check, such files are
+        // accepted silently at every entry point (check passes, repair reports
+        // "ok", restore serves the wrong snapshot's data); restic verifies on
+        // every load (`id != restic.Hash(buf)` -> ErrInvalidData,
+        // internal/repository/raw.go). See exp31 / report
+        // 2026-12-12-rustic-snapshot-id-unverified.
+        if matches!(tpe, FileType::Snapshot | FileType::Index) && hash(&data) != *id {
+            return Err(RusticError::new(
+                ErrorKind::Verification,
+                format!("file of type {tpe} with id {id} does not match its content - it was substituted, rolled back, or corrupted"),
+            ));
+        }
+        Ok(data)
     }
 
     fn read_partial(
