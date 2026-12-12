@@ -892,20 +892,26 @@ impl SnapshotFile {
     // TODO: add documentation!
     pub(crate) fn iter_all_from_backend<B, F>(
         be: &B,
-        filter: F,
+        mut filter: F,
         p: &Progress,
     ) -> RusticResult<impl Iterator<Item = Self>>
     where
         B: DecryptReadBackend,
         F: FnMut(&Self) -> bool,
     {
-        Ok(be
-            .stream_all::<Self>(p)?
-            .into_iter()
-            .map(|item| item.inspect_err(|err| warn!("Error reading snapshot: {err}")))
-            .filter_map(Result::ok)
-            .map(Self::set_id)
-            .filter(filter))
+        let mut snapshots = Vec::new();
+        for res in be.stream_all::<Self>(p)? {
+            // Fail loud on unreadable snapshots: silently skipping them made
+            // "latest" resolution fall back to an older snapshot (rc=0, newest
+            // backup omitted, WARN-only). Consistent with the sibling
+            // `fill_missing`, which propagates read errors.
+            let (id, snap) = res.inspect_err(|err| warn!("Error reading snapshot: {err}"))?;
+            let snap = Self::set_id((id, snap));
+            if filter(&snap) {
+                snapshots.push(snap);
+            }
+        }
+        Ok(snapshots.into_iter())
     }
 
     // TODO: add documentation!
