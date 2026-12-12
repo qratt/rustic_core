@@ -26,6 +26,7 @@ mod integration {
     mod append_only;
     mod backup;
     mod check;
+    mod check_cache_divergence;
     mod chunker;
     mod copy;
     mod dump;

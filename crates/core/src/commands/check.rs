@@ -231,7 +231,10 @@ pub(crate) fn check_repository<S: Open>(
     let be = repo.dbe();
     let cache = repo.cache();
     let hot_be = &repo.be_hot;
-    let raw_be = repo.dbe();
+    // NOT repo.dbe(): that stack is cache-first for cacheable types (Snapshot/
+    // Index), which would make the cache-divergence comparison cache-vs-cache
+    // (blind). Compare against the backend stack without the cache layer.
+    let raw_be = repo.raw_be();
     let collector = CheckResultsCollector::default().log(true);
     if !opts.trust_cache
         && let Some(cache) = &cache
@@ -327,7 +330,7 @@ pub(crate) fn check_repository<S: Open>(
 ///
 /// * If a file is missing or has a different size
 fn check_hot_files(
-    be: &impl ReadBackend,
+    be: &dyn ReadBackend,
     be_hot: &impl ReadBackend,
     file_type: FileType,
     p: &Progress,
@@ -379,7 +382,7 @@ fn check_hot_files(
 fn check_cache_files(
     _concurrency: usize,
     cache: &Cache,
-    be: &impl ReadBackend,
+    be: &dyn ReadBackend,
     file_type: FileType,
     p: &Progress,
     collector: &CheckResultsCollector,
