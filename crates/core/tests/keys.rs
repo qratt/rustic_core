@@ -4,7 +4,8 @@ use std::{fs::File, io::Read, sync::Arc};
 use anyhow::Result;
 use rstest::rstest;
 use rustic_core::{
-    Credentials, FileType, Id, Repository, RepositoryBackends, RepositoryOptions, WriteBackend,
+    ConfigOptions, Credentials, FileType, Id, KeyOptions, ReadBackend, Repository,
+    RepositoryBackends, RepositoryOptions, WriteBackend,
 };
 use rustic_testing::backend::in_memory_backend::InMemoryBackend;
 use sha2::{Digest, Sha256};
@@ -91,5 +92,55 @@ fn add_to_be(be: &impl WriteBackend, tpe: FileType, file: &str) -> Result<()> {
 fn add_bytes_to_be(be: &impl WriteBackend, tpe: FileType, bytes: Vec<u8>) -> Result<()> {
     let id = Id::new(Sha256::digest(&bytes).into());
     be.write_bytes(tpe, &id, true, bytes.into())?;
+    Ok(())
+}
+
+#[test]
+// A stray key file from an interrupted `init` unwraps with the correct password but
+// wraps a different master key; `open` must skip it and find the key that decrypts
+// the config (rustic_core#684). The in-memory backend lists keys by id, so harvest
+// the stray until its id sorts before the real key's id: that is the order under
+// which the old code failed with C001 despite the correct password.
+fn test_stray_key_listed_first_is_skipped() -> Result<()> {
+    let options = RepositoryOptions::default();
+    let be_a = Arc::new(InMemoryBackend::new());
+    let repo_a = Repository::new(&options, &RepositoryBackends::new(be_a.clone(), None))?
+        .init(
+            &Credentials::password("test"),
+            &KeyOptions::default(),
+            &ConfigOptions::default(),
+        )?;
+    drop(repo_a);
+    let id_real = be_a.list(FileType::Key)?[0];
+
+    let mut planted = false;
+    for _ in 0..100 {
+        let arc_b = Arc::new(InMemoryBackend::new());
+        let _ = Repository::new(&options, &RepositoryBackends::new(arc_b.clone(), None))?
+            .init(
+                &Credentials::password("test"),
+                &KeyOptions::default(),
+                &ConfigOptions::default(),
+            )?;
+        let id = arc_b.list(FileType::Key)?[0];
+        if id.to_hex().to_string() < id_real.to_hex().to_string() {
+            be_a.write_bytes(
+                FileType::Key,
+                &id,
+                true,
+                arc_b.read_full(FileType::Key, &id)?.into(),
+            )?;
+            planted = true;
+            break;
+        }
+    }
+    assert!(planted, "no stray key id sorted first in 100 harvests");
+
+    let backends = RepositoryBackends::new(be_a, None);
+    let repo = Repository::new(&options, &backends)?;
+    assert!(repo.open(&Credentials::password("test")).is_ok());
+    assert!(Repository::new(&options, &backends)?
+        .open(&Credentials::password("wrong"))
+        .is_err_and(|err| err.is_incorrect_password()));
     Ok(())
 }
