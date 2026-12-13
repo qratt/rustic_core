@@ -249,6 +249,28 @@ fn test_backup_stdin_command(
     Ok(())
 }
 
+#[rstest]
+fn test_backup_stdin_command_failure_keeps_no_snapshot(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // a producer that fails after streaming data must not leave a partial
+    // snapshot behind (it would become the group's latest silently afterwards)
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let paths = PathList::from_string("-")?;
+    let cmd: CommandInput = "sh -c 'printf partial; exit 1'".parse()?;
+    let opts = BackupOptions::default()
+        .stdin_filename("partial")
+        .stdin_command(cmd);
+    let err = repo.backup(&opts, &paths, SnapshotFile::default()).unwrap_err();
+    assert!(
+        !err.display_log().is_empty(),
+        "expected the producer failure to surface: {err:?}"
+    );
+
+    let repo = repo.to_indexed()?;
+    let snaps = repo.get_all_snapshots()?;
+    assert!(snaps.is_empty(), "no snapshot may survive a failed stdin backup: {snaps:?}");
+    Ok(())
+}
+
 #[cfg(not(any(windows, target_os = "openbsd")))]
 #[rstest]
 fn test_backup_excludes_xattr_entries(set_up_repo: Result<RepoOpen>) -> Result<()> {
