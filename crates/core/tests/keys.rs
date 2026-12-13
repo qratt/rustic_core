@@ -98,45 +98,44 @@ fn add_bytes_to_be(be: &impl WriteBackend, tpe: FileType, bytes: Vec<u8>) -> Res
 #[test]
 // A stray key file from an interrupted `init` unwraps with the correct password but
 // wraps a different master key; `open` must skip it and find the key that decrypts
-// the config (rustic_core#684). The in-memory backend lists keys by id, so harvest
-// the stray until its id sorts before the real key's id: that is the order under
-// which the old code failed with C001 despite the correct password.
+// the config (rustic_core#684). Two independent inits with the same password give
+// two valid key files; the in-memory backend lists keys by id, so planting the
+// smaller-id key file into the larger-id repo makes the stray sort first
+// deterministically - that is the order under which the old code failed with C001
+// despite the correct password. (An earlier harvest-until-first-sort loop had a
+// ~1% flake: P(no draw sorts first in K) = 1/(K+1).)
 fn test_stray_key_listed_first_is_skipped() -> Result<()> {
     let options = RepositoryOptions::default();
     let be_a = Arc::new(InMemoryBackend::new());
-    let repo_a = Repository::new(&options, &RepositoryBackends::new(be_a.clone(), None))?
+    Repository::new(&options, &RepositoryBackends::new(be_a.clone(), None))?
         .init(
             &Credentials::password("test"),
             &KeyOptions::default(),
             &ConfigOptions::default(),
         )?;
-    drop(repo_a);
-    let id_real = be_a.list(FileType::Key)?[0];
+    let id_a = be_a.list(FileType::Key)?[0];
+    let be_b = Arc::new(InMemoryBackend::new());
+    Repository::new(&options, &RepositoryBackends::new(be_b.clone(), None))?
+        .init(
+            &Credentials::password("test"),
+            &KeyOptions::default(),
+            &ConfigOptions::default(),
+        )?;
+    let id_b = be_b.list(FileType::Key)?[0];
+    // stray = smaller id, planted into the repo whose real key has the larger id
+    let (be_real, id_stray, src_be, src_id) = if id_a < id_b {
+        (be_b, id_a, be_a, id_a)
+    } else {
+        (be_a, id_b, be_b, id_b)
+    };
+    be_real.write_bytes(
+        FileType::Key,
+        &id_stray,
+        true,
+        src_be.read_full(FileType::Key, &src_id)?.into(),
+    )?;
 
-    let mut planted = false;
-    for _ in 0..100 {
-        let arc_b = Arc::new(InMemoryBackend::new());
-        let _ = Repository::new(&options, &RepositoryBackends::new(arc_b.clone(), None))?
-            .init(
-                &Credentials::password("test"),
-                &KeyOptions::default(),
-                &ConfigOptions::default(),
-            )?;
-        let id = arc_b.list(FileType::Key)?[0];
-        if id.to_hex().to_string() < id_real.to_hex().to_string() {
-            be_a.write_bytes(
-                FileType::Key,
-                &id,
-                true,
-                arc_b.read_full(FileType::Key, &id)?.into(),
-            )?;
-            planted = true;
-            break;
-        }
-    }
-    assert!(planted, "no stray key id sorted first in 100 harvests");
-
-    let backends = RepositoryBackends::new(be_a, None);
+    let backends = RepositoryBackends::new(be_real, None);
     let repo = Repository::new(&options, &backends)?;
     assert!(repo.open(&Credentials::password("test")).is_ok());
     assert!(Repository::new(&options, &backends)?
