@@ -433,3 +433,53 @@ fn test_restore_snapshot_reusing_blobs_of_packs_marked_in_parallel(
     );
     Ok(())
 }
+
+#[rstest]
+fn test_repair_index_skips_corrupt_index_file() -> Result<()> {
+    // an undecryptable index file must not abort `repair index`: the packs
+    // still hold every blob and the rebuild re-derives the entries (restic
+    // rebuilds over damaged indexes likewise). Rustic aborted with a bare
+    // crypto error, leaving recovery to manual file deletion.
+    use rustic_backend::LocalBackend;
+
+    let tmp = tempdir()?;
+    let be = LocalBackend::new(tmp.path().join("repo").to_str().expect("utf8"), None)?;
+    let backends = RepositoryBackends::new(Arc::new(be), None);
+    let options = RepositoryOptions::default().cache_dir(tmp.path().join("cache"));
+    let repo = Repository::new(&options, &backends)?
+        .init(&Credentials::password("pw"), &KeyOptions::default(), &ConfigOptions::default())?;
+
+    let src = tmp.path().join("src");
+    fs::create_dir(&src)?;
+    fs::write(src.join("f.txt"), b"content")?;
+    let paths = PathList::from_iter(Some(src));
+    let opts = BackupOptions::default().as_path(PathBuf::from("src"));
+    let repo = repo.to_indexed_ids()?;
+    let _ = repo.backup(&opts, &paths, SnapshotFile::default())?;
+    let repo = repo.to_indexed_ids()?;
+
+    let idx_dir = tmp.path().join("repo").join("index");
+    let entries: Vec<PathBuf> = fs::read_dir(&idx_dir)?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(!entries.is_empty(), "expected at least one index file");
+    for p in entries {
+        let mut b = fs::read(&p)?;
+        let mid = b.len() / 2;
+        b[mid] ^= 0x40;
+        fs::write(&p, b)?;
+    }
+
+    // cold cache: the cache-first backend stack would otherwise serve the
+    // healthy cached index copy and hide the corruption from repair
+    fs::remove_dir_all(tmp.path().join("cache"))?;
+
+    repo.repair_index(&RepairIndexOptions::default(), false)?;
+
+    let repo = repo.to_indexed()?;
+    let node = repo.node_from_snapshot_path("latest:src/f.txt", |_| true)?;
+    let mut content = Vec::new();
+    repo.dump(&node, &mut content)?;
+    assert_eq!(content, b"content");
+    Ok(())
+}
