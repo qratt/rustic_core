@@ -341,8 +341,9 @@ pub(crate) fn backup<R: IndexedIds>(
                 Ok(()) => res,
                 Err(err) => {
                     // the producer failed after streaming data: do not keep a
-                    // partial snapshot as the group's latest (disk backups
-                    // keep no snapshot on failure either)
+                    // partial snapshot as the group's latest (disk-source read
+                    // failures keep a flagged snapshot instead; a stdin partial
+                    // carries no flag, so removing it is the safe semantics)
                     repo.delete_snapshots(&[res.id])?;
                     return Err(err);
                 }
