@@ -174,9 +174,52 @@ impl LocalSource {
         }
 
         let needs_entry_filter = !exclude_if_present.is_empty() || !exclude_if_xattr.is_empty();
+        // The walk builder does not apply `filter_entry` to the roots themselves:
+        // a marker file (or xattr) on a backup root would otherwise be silently
+        // ignored. Mark such roots up front and exclude their first-level entries.
+        let marked_roots: Vec<PathBuf> = if needs_entry_filter {
+            backup_paths
+                .iter()
+                .map(AsRef::as_ref)
+                .filter(|p| p.is_dir())
+                .filter(|p| {
+                    exclude_if_present.iter().any(|file| p.join(file).exists())
+                        || {
+                            #[cfg(not(any(windows, target_os = "openbsd")))]
+                            {
+                                xattr::SUPPORTED_PLATFORM
+                                    && !exclude_if_xattr.is_empty()
+                                    && xattr::list(p).is_ok_and(|mut attrs| {
+                                        attrs.any(|attr| exclude_if_xattr.contains(&attr))
+                                    })
+                            }
+                            #[cfg(any(windows, target_os = "openbsd"))]
+                            {
+                                false
+                            }
+                        }
+                })
+                .map(Path::to_path_buf)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for root in &marked_roots {
+            warn!(
+                "backup root {} matches an exclude-if-present/xattr rule; its contents are skipped",
+                root.display()
+            );
+        }
 
         if needs_entry_filter {
             _ = walk_builder.filter_entry(move |entry| {
+                if entry
+                    .path()
+                    .parent()
+                    .is_some_and(|p| marked_roots.iter().any(|root| root == p))
+                {
+                    return false;
+                }
                 // exclude-if-present: skip directories containing a marker file
                 if !exclude_if_present.is_empty()
                     && let Some(tpe) = entry.file_type()
