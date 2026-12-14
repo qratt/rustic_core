@@ -877,6 +877,17 @@ impl RestorePlan {
                 }
             }
 
+        // A file node without content but with non-zero size references
+        // unrecoverable data: refuse instead of silently writing a truncated
+        // (0 B) file. `check` reports this as `FileHasNoContent`; a zero-size
+        // node without content is a valid empty file and stays restorable.
+        if file.content.is_none() && file.meta.size > 0 {
+            return Err(RusticError::new(
+                ErrorKind::Repository,
+                "file `{name}` doesn't have a content",
+            )
+            .attach_context("file", name.display().to_string()));
+        }
         let file_idx = self.names.len();
         // A path that cannot be resolved counts as existing, which writes zeros rather than
         // leaving a hole over whatever is there.

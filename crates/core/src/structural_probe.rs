@@ -13,16 +13,17 @@
 
 use {
     crate::{
+        BytesList, ErrorKind, FileType, Id, RusticError,
         backend::{
-            decrypt::DecryptWriteBackend, local_destination::LocalDestination, ReadBackend,
-            RepositoryBackends, WriteBackend,
+            ReadBackend, RepositoryBackends, WriteBackend, decrypt::DecryptWriteBackend,
+            local_destination::LocalDestination,
         },
         blob::{
+            DataId,
             tree::modify::{
                 ModifierAction, ModifierChange, NodeAction, TreeAction, TreeModifier, Visitor,
             },
             tree::{Tree, TreeId, TreeStreamerOptions},
-            DataId,
         },
         commands::{
             backup::BackupOptions, check::CheckOptions, config::ConfigOptions, key::KeyOptions,
@@ -30,11 +31,10 @@ use {
         },
         error::RusticResult,
         repofile::{
-            snapshotfile::{PathList, SnapshotOptions},
             Metadata, Node, NodeType,
+            snapshotfile::{PathList, SnapshotOptions},
         },
-        repository::{credentials::Credentials, Repository, RepositoryOptions},
-        BytesList, ErrorKind, FileType, Id, RusticError,
+        repository::{Repository, RepositoryOptions, credentials::Credentials},
     },
     anyhow::Result,
     bytes::Bytes,
@@ -212,7 +212,12 @@ fn walk(dir: &std::path::Path, prefix: &str, out: &mut Vec<String>) -> Result<()
 }
 
 #[allow(clippy::print_stdout, clippy::too_many_lines)]
-fn probe(variant: &str, crafted_nodes: Vec<Node>, expected_check: &str) -> Result<()> {
+fn probe(
+    variant: &str,
+    crafted_nodes: Vec<Node>,
+    expected_check: &str,
+    expected_restore_err: Option<&str>,
+) -> Result<()> {
     // --- setup: repo + baseline backup (see MemBackend doc for why not an
     // out-of-crate backend)
     let dir = tempdir()?;
@@ -314,7 +319,16 @@ fn probe(variant: &str, crafted_nodes: Vec<Node>, expected_check: &str) -> Resul
         Ok(())
     })();
     if let Err(err) = restore_outcome {
+        let msg = err.to_string();
         println!("restore: ERR {err}");
+        if let Some(expected) = expected_restore_err {
+            assert!(
+                msg.contains(expected),
+                "restore error did not mention {expected:?}: {msg}"
+            );
+        }
+    } else if let Some(expected) = expected_restore_err {
+        panic!("restore unexpectedly succeeded; expected an error mentioning {expected:?}");
     }
 
     // --- repair snapshots (delete=false: keep the crafted snapshot)
@@ -364,6 +378,7 @@ fn probe_file_has_no_content() -> Result<()> {
         "file_no_content",
         vec![file_node("nofile", 5)],
         "FileHasNoContent",
+        Some("doesn't have a content"),
     )
 }
 
@@ -371,26 +386,31 @@ fn probe_file_has_no_content() -> Result<()> {
 fn probe_file_blob_null_id() -> Result<()> {
     let mut node = file_node("nullid", 5);
     node.content = Some(vec![DataId::default()]);
-    probe("file_blob_null_id", vec![node], "FileBlobHasNullId")
+    probe("file_blob_null_id", vec![node], "FileBlobHasNullId", None)
 }
 
 #[test]
 fn probe_file_blob_not_in_index() -> Result<()> {
     let mut node = file_node("missing", 5);
     node.content = Some(vec![data_id(&"aa".repeat(32))]);
-    probe("file_blob_not_in_index", vec![node], "FileBlobNotInIndex")
+    probe(
+        "file_blob_not_in_index",
+        vec![node],
+        "FileBlobNotInIndex",
+        None,
+    )
 }
 
 #[test]
 fn probe_dir_no_subtree() -> Result<()> {
-    probe("dir_no_subtree", vec![dir_node("nodir")], "NoSubTree")
+    probe("dir_no_subtree", vec![dir_node("nodir")], "NoSubTree", None)
 }
 
 #[test]
 fn probe_dir_null_subtree() -> Result<()> {
     let mut node = dir_node("nullsub");
     node.subtree = Some(TreeId::default());
-    probe("dir_null_subtree", vec![node], "NullSubTree")
+    probe("dir_null_subtree", vec![node], "NullSubTree", None)
 }
 
 #[test]
@@ -401,6 +421,7 @@ fn probe_dir_subtree_missing_in_index() -> Result<()> {
         "dir_subtree_missing_in_index",
         vec![node],
         "SubTreeMissingInIndex",
+        None,
     )
 }
 

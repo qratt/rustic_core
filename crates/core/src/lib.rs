@@ -118,13 +118,13 @@ pub(crate) mod error;
 pub(crate) mod id;
 pub(crate) mod index;
 pub(crate) mod progress;
+/// Structs which are saved in JSON or binary format in the repository
+pub mod repofile;
+pub(crate) mod repository;
 /// Test-only structural probe (coverage-guided): crafted repo structures through
 /// the repo's own write path. See the module doc.
 #[cfg(test)]
 mod structural_probe;
-/// Structs which are saved in JSON or binary format in the repository
-pub mod repofile;
-pub(crate) mod repository;
 /// Virtual File System support - allows to act on the repository like on a file system
 pub mod vfs;
 
