@@ -95,8 +95,15 @@ where
                             // process next normal path component - other components are simply ignored
                             if let Some(p) = comp_to_osstr(comp).ok().flatten() {
                                 if node.is_dir() && path == &self.path {
-                                    let (path, node, _) = self.item.take().unwrap();
+                                    let (path, mut node, _) = self.item.take().unwrap();
                                     self.item = self.iter.next();
+                                    // the node name is the name in the snapshot's
+                                    // namespace (last component of its path), not the
+                                    // source filesystem's - they differ when `as_path`
+                                    // relabels the backup root
+                                    if let Some(name) = path.file_name() {
+                                        node.name = name.to_string_lossy().into_owned();
+                                    }
                                     let name = node.name().into_owned();
                                     return Some(TreeType::NewTree((path, node, name)));
                                 }

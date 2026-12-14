@@ -1,4 +1,10 @@
-use std::{fs, path::PathBuf, str::FromStr, sync::Arc};
+use std::{
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::Arc,
+};
 
 #[cfg(not(windows))]
 use std::os::unix::fs::MetadataExt;
@@ -87,11 +93,7 @@ fn backup_hello(repo: RepoOpen) -> Result<Repository<impl IndexedFull>> {
 }
 
 /// Restore `snap_path` into `dir`
-fn restore_into<S: IndexedFull>(
-    repo: &Repository<S>,
-    snap_path: &str,
-    dir: &std::path::Path,
-) -> Result<()> {
+fn restore_into<S: IndexedFull>(repo: &Repository<S>, snap_path: &str, dir: &Path) -> Result<()> {
     let node = repo.node_from_snapshot_path(snap_path, |_| true)?;
     let ls = repo.ls(&node, &LsOptions::default())?;
     let dest = LocalDestination::new(dir.to_str().unwrap(), true, !node.is_dir())?;
@@ -148,4 +150,77 @@ fn test_restore_over_read_only_file_returns_error(set_up_repo: Result<RepoOpen>)
         assert!(res.is_err());
     }
     Ok(())
+}
+
+/// The source root directory's metadata must survive backup and restore.
+/// The walker used to skip the depth-0 entry, so the tree carried a
+/// synthesized 0o755 node for the root and the stored mode/ownership/times/
+/// xattrs of the backed-up top directory were silently dropped.
+#[rstest]
+#[cfg(not(windows))]
+fn test_source_root_metadata_preserved(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    const GO_MODE_STICKY: u32 = 1 << 20; // go-mode sticky bit as stored by the mapper
+
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let tmp = tempdir()?;
+    fs::create_dir(tmp.path().join("inner"))?;
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o1777))?;
+    fs::write(tmp.path().join("plain.txt"), b"x")?;
+    let src_name = tmp
+        .path()
+        .file_name()
+        .and_then(OsStr::to_str)
+        .expect("utf8 name");
+    let opts = BackupOptions::default().as_path(tmp.path().to_path_buf());
+    let _snap = repo.backup(
+        &opts,
+        &PathList::from_string(tmp.path().to_str().expect("utf8"))?,
+        SnapshotFile::default(),
+    )?;
+
+    let repo = repo.to_indexed()?;
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let nodes: Vec<_> = ls.into_iter().collect::<Result<_, _>>()?;
+    let stored = nodes
+        .iter()
+        .find(|(path, _)| {
+            path.components()
+                .next_back()
+                .is_some_and(|c| c.as_os_str() == src_name)
+        })
+        .map(|(_, node)| node.meta.mode.unwrap_or(0))
+        .expect("source root node in tree");
+    assert_ne!(
+        stored & GO_MODE_STICKY,
+        0,
+        "stored source root mode {stored:o} lost the sticky bit"
+    );
+
+    let dest_dir = tempdir()?;
+    let dest = LocalDestination::new(dest_dir.path().to_str().expect("utf8"), true, false)?;
+    let restore_opts = RestoreOptions::default();
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let plan = repo.prepare_restore(&restore_opts, ls.clone(), &dest, false)?;
+    repo.restore(plan, &restore_opts, ls, &dest)?;
+    let restored = find_dir(dest_dir.path(), src_name).expect("source root restored");
+    let mode = fs::metadata(&restored)?.permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o1777, "restored source root mode {mode:o} != 1777");
+    Ok(())
+}
+
+fn find_dir(p: &Path, name: &str) -> Option<PathBuf> {
+    for e in fs::read_dir(p).ok()? {
+        let e = e.ok()?;
+        let fp = e.path();
+        if e.file_name() == name && fp.is_dir() {
+            return Some(fp);
+        }
+        if let Some(h) = find_dir(&fp, name) {
+            return Some(h);
+        }
+    }
+    None
 }
