@@ -73,6 +73,8 @@ pub(crate) fn repair_index<S: Open>(
     let p = repo.progress_counter("reading index...");
     let index_ids: Vec<_> = be.list_with_size(FileType::Index)?;
     p.set_length(index_ids.len());
+    // no usable index to drive the pack scan -> drive it by the payloads
+    let mut rebuild_from_packs = index_ids.is_empty();
     for (index_id, _) in index_ids {
         // An unreadable index file must not abort the repair: rebuild it
         // from the pack contents (the source of truth for index entries).
@@ -86,6 +88,7 @@ pub(crate) fn repair_index<S: Open>(
                     "index file {index_id} unreadable, rebuilding from packs: {}",
                     err.display_log()
                 );
+                rebuild_from_packs = true;
                 IndexFile::default()
             }
         };
@@ -104,7 +107,16 @@ pub(crate) fn repair_index<S: Open>(
     }
     p.finish();
 
-    let pack_read_header = checker.into_pack_to_read();
+    let pack_read_header = if rebuild_from_packs {
+        // The index (partially) unreadable: enumerate the backend's packs so
+        // the rebuild is driven by the payloads, not by the broken index.
+        be.list_with_size(FileType::Pack)?
+            .into_iter()
+            .map(|(id, size)| (PackId::from(id), None, size))
+            .collect()
+    } else {
+        checker.into_pack_to_read()
+    };
     repo.warm_up_wait(pack_read_header.iter().map(|(id, _, _)| *id))?;
 
     let indexer = Indexer::new(be.clone()).into_shared();
