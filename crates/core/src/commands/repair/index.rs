@@ -11,7 +11,9 @@ use crate::{
     },
     error::{ErrorKind, RusticError, RusticResult},
     index::{GlobalIndex, binarysorted::IndexCollector, indexer::Indexer},
-    repofile::{IndexFile, IndexPack, PackHeader, PackHeaderRef, packfile::PackId},
+    repofile::{
+        IndexFile, IndexPack, PackHeader, PackHeaderRef, indexfile::IndexMarkType, packfile::PackId,
+    },
     repository::{Open, Repository},
 };
 
@@ -52,9 +54,15 @@ pub(crate) fn repair_index<S: Open>(
     let be = repo.dbe();
     let mut checker = PackChecker::new(repo)?;
 
+    // Pack marks (deletion grace / recovery state) are index metadata, not
+    // pack data: rebuilding the index must not cancel them.
+    let mut marks: HashMap<PackId, IndexMarkType> = HashMap::new();
     let p = repo.progress_counter("reading index...");
     for index in be.stream_all::<IndexFile>(&p)? {
         let (index_id, index) = index?;
+        for pk in &index.packs {
+            *marks.entry(pk.id).or_insert(IndexMarkType::None) = pk.mark;
+        }
         let (new_index, changed) = checker.check_pack(index, opts.read_all);
         match (changed, dry_run) {
             (true, true) => info!("would have modified index file {index_id}"),
@@ -89,10 +97,12 @@ pub(crate) fn repair_index<S: Open>(
                 let pack = IndexPack {
                     blobs: header.into_blobs(),
                     id,
+                    mark: marks.get(&id).copied().unwrap_or_default(),
                     ..Default::default()
                 };
                 if !dry_run {
-                    // write pack file to index - without the delete mark
+                    // keep the pack's mark: losing it would cancel the
+                    // prune deletion grace period (keep_marked)
                     indexer.write().unwrap().add(pack)?;
                 }
             }
