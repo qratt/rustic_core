@@ -493,10 +493,19 @@ const CHAOS_CASES: u64 = 48;
 #[test]
 #[allow(clippy::print_stdout, clippy::too_many_lines)]
 fn probe_chaos_no_panic() {
-    let mut lcg = Lcg(0x0BAD_C0DE_DEAD_BEEF);
+    // Exploration knobs (test-only): override seed / case count via env.
+    let seed = std::env::var("CHAOS_SEED")
+        .ok()
+        .and_then(|v| u64::from_str_radix(&v, 16).ok())
+        .unwrap_or(0x0BAD_C0DE_DEAD_BEEF);
+    let cases = std::env::var("CHAOS_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(CHAOS_CASES);
+    let mut lcg = Lcg(seed);
     let mut panics: Vec<(u64, String)> = Vec::new();
 
-    for case in 0..CHAOS_CASES {
+    for case in 0..cases {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_chaos_case(&mut lcg, case)
         }));
