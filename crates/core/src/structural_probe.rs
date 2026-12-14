@@ -1,0 +1,409 @@
+//! Structural probe: exercise check/repair/restore against semantically crafted
+//! but crypto-valid repository structures the test suite never reaches.
+//!
+//! Coverage-guided target selection (2026-12-14): `commands/check.rs` tree-level
+//! error variants (FileHasNoContent, FileBlobHasNullId, NoSubTree, NullSubTree,
+//! SubTreeMissingInIndex) showed as uncovered regions in the suite-wide coverage
+//! report. The variants need trees that deserialize but carry invalid semantics;
+//! those are planted here through the repo's own write path (TreeModifier +
+//! save_file), so every structure is crypto-valid and reaches the check logic.
+//!
+//! Test-only (`#[cfg(test)] mod structural_probe;` in lib.rs). Observations are
+//! printed — run with `cargo test --lib structural_probe -- --nocapture`.
+
+use {
+    crate::{
+        backend::{
+            decrypt::DecryptWriteBackend, local_destination::LocalDestination, ReadBackend,
+            RepositoryBackends, WriteBackend,
+        },
+        blob::{
+            tree::modify::{
+                ModifierAction, ModifierChange, NodeAction, TreeAction, TreeModifier, Visitor,
+            },
+            tree::{Tree, TreeId, TreeStreamerOptions},
+            DataId,
+        },
+        commands::{
+            backup::BackupOptions, check::CheckOptions, config::ConfigOptions, key::KeyOptions,
+            repair::snapshots::RepairSnapshotsOptions, restore::RestoreOptions,
+        },
+        error::RusticResult,
+        repofile::{
+            snapshotfile::{PathList, SnapshotOptions},
+            Metadata, Node, NodeType,
+        },
+        repository::{credentials::Credentials, Repository, RepositoryOptions},
+        BytesList, ErrorKind, FileType, Id, RusticError,
+    },
+    anyhow::Result,
+    bytes::Bytes,
+    enum_map::EnumMap,
+    std::{
+        collections::BTreeMap,
+        fs,
+        path::PathBuf,
+        sync::{Arc, Mutex},
+    },
+    tempfile::tempdir,
+};
+
+/// Minimal in-crate test backend. The lib's own test build compiles a second
+/// `rustic_core` (dev-dependents like `rustic_testing`/`rustic_backend` link
+/// the non-test copy), so *no* out-of-crate backend implements the traits
+/// under test here. This implements them directly: per-`FileType` ordered map
+/// storage, always warm (no cold-storage simulation). Storage semantics mirror
+/// `rustic_testing`'s `InMemoryBackend` (duplicate write / missing remove error).
+#[derive(Debug)]
+struct MemBackend {
+    map: Mutex<EnumMap<FileType, BTreeMap<Id, Bytes>>>,
+}
+
+impl Default for MemBackend {
+    fn default() -> Self {
+        Self {
+            map: Mutex::new(EnumMap::from_fn(|_| BTreeMap::new())),
+        }
+    }
+}
+
+impl ReadBackend for MemBackend {
+    fn location(&self) -> String {
+        "mem".to_string()
+    }
+
+    fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
+        Ok(self.map.lock().unwrap()[tpe]
+            .iter()
+            .map(|(id, b)| (*id, u32::try_from(b.len()).expect("size fits u32")))
+            .collect())
+    }
+
+    fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
+        self.map.lock().unwrap()[tpe]
+            .get(id)
+            .cloned()
+            .ok_or_else(|| {
+                RusticError::new(
+                    ErrorKind::Backend,
+                    "Element tpe: {tpe}, id: {id} does not exist in backend",
+                )
+                .attach_context("tpe", tpe.to_string())
+                .attach_context("id", id.to_string())
+            })
+    }
+
+    fn read_partial(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        _cacheable: bool,
+        offset: u32,
+        length: u32,
+    ) -> RusticResult<Bytes> {
+        let full = self.read_full(tpe, id)?;
+        Ok(full.slice(offset as usize..(offset + length) as usize))
+    }
+
+    fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
+        format!("{}/{}", tpe.dirname(), id.to_hex().as_str())
+    }
+}
+
+impl WriteBackend for MemBackend {
+    fn create(&self) -> RusticResult<()> {
+        Ok(())
+    }
+
+    fn write_bytes(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        _cacheable: bool,
+        content: BytesList,
+    ) -> RusticResult<()> {
+        let mut buf = Vec::new();
+        for chunk in content.slice() {
+            buf.extend_from_slice(chunk);
+        }
+        if self.map.lock().unwrap()[tpe]
+            .insert(*id, Bytes::from(buf))
+            .is_some()
+        {
+            return Err(
+                RusticError::new(ErrorKind::Backend, "ID `{id}` already exists.")
+                    .attach_context("id", id.to_string()),
+            );
+        }
+        Ok(())
+    }
+
+    fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {
+        if self.map.lock().unwrap()[tpe].remove(id).is_none() {
+            return Err(
+                RusticError::new(ErrorKind::Backend, "ID `{id}` does not exist.")
+                    .attach_context("id", id.to_string()),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Visitor planting a fully crafted root tree: the original tree is discarded,
+/// every crafted node passes through unmodified (no recursion, no validation),
+/// and the modifier serializes/packs/indexes it.
+struct Planter {
+    tree: Tree,
+}
+
+impl Visitor for Planter {
+    fn pre_process_tree(&mut self, _tree: RusticResult<Tree>) -> RusticResult<TreeAction> {
+        Ok(TreeAction::ProcessChangedTree(std::mem::take(
+            &mut self.tree,
+        )))
+    }
+
+    /// Default `pre_process` short-circuits to `Unchanged` (skip the subtree);
+    /// force processing so the crafted tree is walked and saved.
+    fn pre_process(&self, _path: &PathBuf, id: TreeId) -> ModifierAction {
+        ModifierAction::Process(id)
+    }
+
+    fn process_node(&mut self, _path: &PathBuf, node: Node, _id: TreeId) -> NodeAction {
+        NodeAction::Node(node, true)
+    }
+}
+
+fn file_node(name: &str, size: u64) -> Node {
+    Node::new_node(
+        std::ffi::OsStr::new(name),
+        NodeType::File,
+        Metadata {
+            size,
+            ..Default::default()
+        },
+    )
+}
+
+fn dir_node(name: &str) -> Node {
+    Node::new_node(
+        std::ffi::OsStr::new(name),
+        NodeType::Dir,
+        Metadata::default(),
+    )
+}
+
+fn data_id(hex: &str) -> DataId {
+    hex.parse().expect("valid hex id")
+}
+fn walk(dir: &std::path::Path, prefix: &str, out: &mut Vec<String>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+        if path.is_dir() {
+            out.push(format!("{name}/"));
+            walk(&path, &format!("{name}/"), out)?;
+        } else {
+            out.push(format!("{name} ({} B)", fs::metadata(&path)?.len()));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::print_stdout, clippy::too_many_lines)]
+fn probe(variant: &str, crafted_nodes: Vec<Node>, expected_check: &str) -> Result<()> {
+    // --- setup: repo + baseline backup (see MemBackend doc for why not an
+    // out-of-crate backend)
+    let dir = tempdir()?;
+    let cache = dir.path().join("cache");
+    let backends = RepositoryBackends::new(Arc::new(MemBackend::default()), None);
+    let options = RepositoryOptions::default().cache_dir(cache);
+    let creds = Credentials::password("probe");
+    let src = tempdir()?;
+    fs::create_dir_all(src.path().join("sub/deep"))?;
+    fs::write(src.path().join("file.txt"), b"hello probe\n")?;
+    fs::write(src.path().join("sub/nested.txt"), b"nested content\n")?;
+    fs::write(src.path().join("sub/deep/x.bin"), vec![7u8; 1000])?;
+
+    let repo = Repository::new(&options, &backends)?
+        .init(&creds, &KeyOptions::default(), &ConfigOptions::default())?
+        .to_indexed_ids()?;
+    let paths = PathList::from_iter(Some(src.path().to_path_buf())).sanitize()?;
+    let snap0 = repo.backup(
+        &BackupOptions::default().as_path(PathBuf::from("root")),
+        &paths,
+        SnapshotOptions::default().to_snapshot()?,
+    )?;
+    let root_tree = snap0.tree;
+    let repo = repo.to_indexed()?;
+
+    // --- plant the crafted tree through the repo's own write path
+    let mut crafted = Tree::new();
+    for node in crafted_nodes {
+        crafted.add(node);
+    }
+    let be = repo.dbe();
+    let modifier = TreeModifier::new(be, repo.index(), repo.config(), false)?;
+    let mut planter = Planter { tree: crafted };
+    let change = modifier.modify_tree(PathBuf::new(), root_tree, &mut planter)?;
+    modifier.finalize()?;
+    let ModifierChange::Changed(crafted_tree) = change else {
+        panic!("planting failed: {change:?}");
+    };
+
+    // --- crafted snapshot referencing it (same time as snap0; addressed by id)
+    let be = repo.dbe();
+    let mut snap = snap0.clone();
+    snap.tree = crafted_tree;
+    snap.original = Some(snap0.id);
+    let crafted_snap = be.save_file(&snap)?;
+
+    // --- fresh handle: the index must be re-read to see the planted tree
+    let repo = Repository::new(&options, &backends)?
+        .open(&creds)?
+        .to_indexed()?;
+    let snap_expr = format!("{crafted_snap}:");
+    println!("\n===== variant {variant} (crafted snapshot {crafted_snap})");
+
+    // --- check
+    let results = repo.check(CheckOptions::default())?;
+    let dump: Vec<String> = results
+        .0
+        .iter()
+        .map(|(level, err)| format!("{level:?} {err:?}"))
+        .collect();
+    for line in &dump {
+        println!("check: {line}");
+    }
+    assert!(
+        dump.iter().any(|d| d.contains(expected_check)),
+        "check did not report {expected_check}; got:\n{dump:#?}"
+    );
+
+    // --- ls
+    match repo.node_from_snapshot_path(&snap_expr, |_| true) {
+        Ok(node) => {
+            let names: Vec<String> = repo
+                .ls(&node, &TreeStreamerOptions::default())?
+                .map(|entry| match entry {
+                    Ok((path, _)) => path.to_string_lossy().into_owned(),
+                    Err(err) => format!("ERR {err}"),
+                })
+                .collect();
+            println!("ls: {names:?}");
+        }
+        Err(err) => println!("ls(node): ERR {err}"),
+    }
+
+    // --- restore (before repair: snapshot still addressed by its crafted id).
+    // A crafted tree may legitimately break restore at any stage (e.g. a
+    // dangling blob reference trips an Internal "should be there" invariant);
+    // record the failure mode and continue to repair.
+    let restore_src = tempdir()?;
+    let restore_outcome = (|| -> Result<()> {
+        let node = repo.node_from_snapshot_path(&snap_expr, |_| true)?;
+        let dest = LocalDestination::new(restore_src.path().to_str().expect("utf-8"), true, false)?;
+        let restore_opts = RestoreOptions::default();
+        let ls = repo.ls(&node, &TreeStreamerOptions::default())?;
+        let plan = repo.prepare_restore(&restore_opts, ls.clone(), &dest, false)?;
+        repo.restore(plan, &restore_opts, ls, &dest)?;
+        let mut restored: Vec<String> = Vec::new();
+        walk(restore_src.path(), "", &mut restored)?;
+        println!("restore: Ok, output: {restored:?}");
+        Ok(())
+    })();
+    if let Err(err) = restore_outcome {
+        println!("restore: ERR {err}");
+    }
+
+    // --- repair snapshots (delete=false: keep the crafted snapshot)
+    let all_snaps = repo.get_all_snapshots()?;
+    let repair_opts = RepairSnapshotsOptions::default().delete(false);
+    match repo.repair_snapshots(&repair_opts, all_snaps, false) {
+        Ok(()) => println!("repair: Ok"),
+        Err(err) => println!("repair: ERR {err}"),
+    }
+
+    // --- post-repair state: every snapshot, its tags and its listing
+    let reopened = Repository::new(&options, &backends)?
+        .open(&creds)?
+        .to_indexed()?;
+    for s in reopened.get_all_snapshots()? {
+        let expr = format!("{}:", s.id);
+        let listing = match reopened.node_from_snapshot_path(&expr, |_| true) {
+            Ok(node) => {
+                let names: Vec<String> = reopened
+                    .ls(&node, &TreeStreamerOptions::default())
+                    .map_or_else(
+                        |err| vec![format!("ERR {err}")],
+                        |entries| {
+                            entries
+                                .map(|entry| match entry {
+                                    Ok((path, _)) => path.to_string_lossy().into_owned(),
+                                    Err(err) => format!("ERR {err}"),
+                                })
+                                .collect()
+                        },
+                    );
+                format!("{names:?}")
+            }
+            Err(err) => format!("ERR {err}"),
+        };
+        println!(
+            "post-repair snapshot {} tags={:?} original={:?}: {listing}",
+            s.id, s.tags, s.original
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn probe_file_has_no_content() -> Result<()> {
+    probe(
+        "file_no_content",
+        vec![file_node("nofile", 5)],
+        "FileHasNoContent",
+    )
+}
+
+#[test]
+fn probe_file_blob_null_id() -> Result<()> {
+    let mut node = file_node("nullid", 5);
+    node.content = Some(vec![DataId::default()]);
+    probe("file_blob_null_id", vec![node], "FileBlobHasNullId")
+}
+
+#[test]
+fn probe_file_blob_not_in_index() -> Result<()> {
+    let mut node = file_node("missing", 5);
+    node.content = Some(vec![data_id(&"aa".repeat(32))]);
+    probe("file_blob_not_in_index", vec![node], "FileBlobNotInIndex")
+}
+
+#[test]
+fn probe_dir_no_subtree() -> Result<()> {
+    probe("dir_no_subtree", vec![dir_node("nodir")], "NoSubTree")
+}
+
+#[test]
+fn probe_dir_null_subtree() -> Result<()> {
+    let mut node = dir_node("nullsub");
+    node.subtree = Some(TreeId::default());
+    probe("dir_null_subtree", vec![node], "NullSubTree")
+}
+
+#[test]
+fn probe_dir_subtree_missing_in_index() -> Result<()> {
+    let mut node = dir_node("missingsub");
+    node.subtree = Some(data_id_tree(&"bb".repeat(32)));
+    probe(
+        "dir_subtree_missing_in_index",
+        vec![node],
+        "SubTreeMissingInIndex",
+    )
+}
+
+fn data_id_tree(hex: &str) -> TreeId {
+    hex.parse().expect("valid hex tree id")
+}
