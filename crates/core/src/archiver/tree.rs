@@ -92,14 +92,27 @@ where
                     Ok(missing_dirs) => {
                         for comp in missing_dirs.components() {
                             self.path.push(comp);
+                            // the entry's own directory node at this depth IS the
+                            // tree's root node - check before the normal-component
+                            // gate, else the RootDir component of an as_path="/"
+                            // relabelled backup root never becomes the root node
+                            // and the source root lands as a child node (extra
+                            // nesting level on restore)
+                            if node.is_dir() && path == &self.path {
+                                let (path, mut node, _) = self.item.take().unwrap();
+                                self.item = self.iter.next();
+                                // the node name is the name in the snapshot's
+                                // namespace (last component of its path), not the
+                                // source filesystem's - they differ when `as_path`
+                                // relabels the backup root
+                                if let Some(name) = path.file_name() {
+                                    node.name = name.to_string_lossy().into_owned();
+                                }
+                                let name = node.name().into_owned();
+                                return Some(TreeType::NewTree((path, node, name)));
+                            }
                             // process next normal path component - other components are simply ignored
                             if let Some(p) = comp_to_osstr(comp).ok().flatten() {
-                                if node.is_dir() && path == &self.path {
-                                    let (path, node, _) = self.item.take().unwrap();
-                                    self.item = self.iter.next();
-                                    let name = node.name().into_owned();
-                                    return Some(TreeType::NewTree((path, node, name)));
-                                }
                                 // Use mode 755 for missing dirs, so they can be accessed
                                 let meta = Metadata {
                                     mode: Some(0o755),
@@ -137,7 +150,9 @@ mod tests {
             (
                 Path::new(&p).to_path_buf(),
                 Node::new_node(
-                    Path::new(&p).file_name().unwrap(),
+                    Path::new(&p)
+                        .file_name()
+                        .unwrap_or_else(|| Path::new(p).as_os_str()),
                     NodeType::Dir,
                     Metadata::default(),
                 ),
@@ -157,6 +172,7 @@ mod tests {
     #[case("complex", ["a/b", "a/b/c", "a/b/d", "f"].to_vec())]
     #[case("complex_root", ["/a/b", "/a/b/c", "/a/b/d", "/f"].to_vec())]
     #[case("complex_relative", ["./a/b", "./a/b/c", "./a/b/d", "./f"].to_vec())]
+    #[case("as_path_root", ["/", "/a", "/a/b"].to_vec())]
     fn test_tree_iter_nix(#[case] case: &str, #[case] paths: Vec<&str>) {
         test_tree_iter(case, paths);
     }
