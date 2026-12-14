@@ -50,6 +50,24 @@ pub(crate) fn repair_index<S: Open>(
     }
 
     let be = repo.dbe();
+
+    // The read cache can mask backend corruption from the rebuild decision:
+    // a valid cached copy makes the stream below see healthy objects, so
+    // repair exits "nothing to do" while check keeps failing on the backend
+    // (cache-divergence comparison via raw_be). Drop the cached copies of
+    // exactly the objects this command validates (lists come from the
+    // backend, the cache wrapper's list is backend-truth), so the reads
+    // below observe the true backend state.
+    if let Some(cache) = repo.cache() {
+        for (id, _) in be.list_with_size(FileType::Index)? {
+            _ = cache.remove(FileType::Index, &id);
+        }
+        if opts.read_all {
+            for (id, _) in be.list_with_size(FileType::Pack)? {
+                _ = cache.remove(FileType::Pack, &id);
+            }
+        }
+    }
     let mut checker = PackChecker::new(repo)?;
 
     let p = repo.progress_counter("reading index...");
