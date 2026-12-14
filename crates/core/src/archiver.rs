@@ -167,9 +167,15 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
                 }
                 Ok(ReadSourceEntry { path, node, open }) => {
                     let snapshot_path = if let Some(as_path) = as_path {
-                        as_path
-                            .clone()
-                            .join(path.strip_prefix(backup_path).unwrap())
+                        let stripped = path.strip_prefix(backup_path).unwrap();
+                        // the source root itself strips to empty; joining would
+                        // append a trailing separator and break the tree-root
+                        // detection in `TreeIterator`
+                        if stripped.as_os_str().is_empty() {
+                            as_path.clone()
+                        } else {
+                            as_path.join(stripped)
+                        }
                     } else {
                         path
                     };
