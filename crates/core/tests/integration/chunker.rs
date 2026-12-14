@@ -88,3 +88,25 @@ fn test_backup_zeros(set_up_repo: Result<RepoOpen>, #[case] chunker: Chunker) ->
     assert_eq!(restored, data);
     Ok(())
 }
+
+/// `chunk_size=0` must be rejected at apply time: with the fixed-size chunker
+/// it would store every file with empty content (silent data loss, rc=0);
+/// with rabin it underflows the power-of-2 check in debug builds.
+#[rstest]
+fn test_chunk_size_zero_is_rejected(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let mut repo = set_up_repo?.to_indexed_ids()?;
+    for chunker in [Chunker::FixedSize, Chunker::Rabin] {
+        let opts = ConfigOptions::default()
+            .set_chunker(chunker)
+            .set_chunk_size(ByteSize(0));
+        let err = repo
+            .apply_config(&opts)
+            .expect_err("chunk_size=0 must be rejected");
+        assert!(
+            err.to_string()
+                .contains("chunk size must be greater than 0"),
+            "unexpected error: {err}"
+        );
+    }
+    Ok(())
+}
