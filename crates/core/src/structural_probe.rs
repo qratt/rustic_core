@@ -461,3 +461,226 @@ fn probe_file_size_mismatch() -> Result<()> {
 fn data_id_tree(hex: &str) -> TreeId {
     hex.parse().expect("valid hex tree id")
 }
+
+// ---------------------------------------------------------------------------
+// Chaos probe: random node shapes through check/ls/restore/repair. No panic
+// is allowed in any operation (a panic on a crafted-but-crypto-valid repo is
+// a finding); non-panic anomalies are printed for triage. Deterministic:
+// fixed LCG seed.
+// ---------------------------------------------------------------------------
+
+/// xorshift64* — deterministic, dependency-free.
+struct Lcg(u64);
+
+impl Lcg {
+    fn next_u64(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn pick<T: Clone>(&mut self, pool: &[T]) -> T {
+        let idx =
+            usize::try_from(self.next_u64() % u64::try_from(pool.len()).expect("non-empty pool"))
+                .expect("pool length fits usize");
+        pool[idx].clone()
+    }
+}
+
+const CHAOS_CASES: u64 = 48;
+
+#[test]
+#[allow(clippy::print_stdout, clippy::too_many_lines)]
+fn probe_chaos_no_panic() {
+    let mut lcg = Lcg(0x0BAD_C0DE_DEAD_BEEF);
+    let mut panics: Vec<(u64, String)> = Vec::new();
+
+    for case in 0..CHAOS_CASES {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_chaos_case(&mut lcg, case)
+        }));
+        match result {
+            Ok(Ok(summary)) => println!("chaos case {case}: {summary}"),
+            Ok(Err(err)) => println!("chaos case {case}: SETUP/OP ERR {err}"),
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "<non-string payload>".to_string());
+                panics.push((case, msg));
+            }
+        }
+    }
+
+    assert!(panics.is_empty(), "panic(s) in chaos probe: {panics:#?}");
+}
+
+fn chaos_nodes(lcg: &mut Lcg, valid_blob: DataId, valid_tree: TreeId) -> Vec<Node> {
+    let names: Vec<String> = vec![
+        String::new(),
+        "..".into(),
+        ".".into(),
+        "a/b".into(),
+        "../esc".into(),
+        "ünïcodé".into(),
+        "nul\0name".into(),
+        ".hidden".into(),
+        "x".repeat(255),
+        "x".repeat(300),
+    ];
+    let count = 1 + lcg.next_u64() % 3;
+    let mut nodes = Vec::new();
+    for _ in 0..count {
+        let name = lcg.pick(&names);
+        let tpe = lcg.pick(&[
+            NodeType::File,
+            NodeType::Dir,
+            NodeType::Symlink {
+                linktarget: "t".into(),
+                linktarget_raw: None,
+            },
+            NodeType::Fifo,
+            NodeType::Socket,
+        ]);
+        let size = lcg.pick(&[0u64, 1, 5, 12, 100, u64::MAX]);
+        let mut node = Node::new_node(
+            std::ffi::OsStr::new(&name),
+            tpe,
+            Metadata {
+                size,
+                ..Default::default()
+            },
+        );
+        match lcg.pick(&[0u8; 7]) {
+            0 => {} // content: None
+            1 => node.content = Some(vec![]),
+            2 => node.content = Some(vec![valid_blob]),
+            3 => node.content = Some(vec![DataId::default()]),
+            4 => node.content = Some(vec![data_id(&"aa".repeat(32))]),
+            5 => node.content = Some(vec![valid_blob, valid_blob]),
+            _ => node.content = Some(vec![data_id(&"cc".repeat(32)), DataId::default()]),
+        }
+        match lcg.pick(&[0u8; 5]) {
+            0 => {} // subtree: None
+            1 => node.subtree = Some(TreeId::default()),
+            2 => node.subtree = Some(data_id_tree(&"bb".repeat(32))),
+            3 => node.subtree = Some(valid_tree),
+            _ => node.subtree = Some(data_id_tree(&"dd".repeat(32))),
+        }
+        nodes.push(node);
+    }
+    nodes
+}
+
+fn run_chaos_case(lcg: &mut Lcg, _case: u64) -> Result<String> {
+    // --- setup (same shape as probe())
+    let dir = tempdir()?;
+    let cache = dir.path().join("cache");
+    let backends = RepositoryBackends::new(Arc::new(MemBackend::default()), None);
+    let options = RepositoryOptions::default().cache_dir(cache);
+    let creds = Credentials::password("chaos");
+    let src = tempdir()?;
+    fs::write(src.path().join("file.txt"), b"hello probe\n")?;
+
+    let repo = Repository::new(&options, &backends)?
+        .init(&creds, &KeyOptions::default(), &ConfigOptions::default())?
+        .to_indexed_ids()?;
+    let paths = PathList::from_iter(Some(src.path().to_path_buf())).sanitize()?;
+    let snap0 = repo.backup(
+        &BackupOptions::default().as_path(PathBuf::from("root")),
+        &paths,
+        SnapshotOptions::default().to_snapshot()?,
+    )?;
+    let root_tree = snap0.tree;
+    let valid_blob = DataId::from(hash(b"hello probe\n"));
+    let repo = repo.to_indexed()?;
+
+    // --- plant the random tree
+    let mut crafted = Tree::new();
+    for n in chaos_nodes(lcg, valid_blob, root_tree) {
+        crafted.add(n);
+    }
+    let be = repo.dbe();
+    let modifier = TreeModifier::new(be, repo.index(), repo.config(), false)?;
+    let mut planter = Planter { tree: crafted };
+    let change = modifier.modify_tree(PathBuf::new(), root_tree, &mut planter)?;
+    modifier.finalize()?;
+    let ModifierChange::Changed(crafted_tree) = change else {
+        anyhow::bail!("planting failed: {change:?}");
+    };
+
+    let be = repo.dbe();
+    let mut snap = snap0.clone();
+    snap.tree = crafted_tree;
+    snap.original = Some(snap0.id);
+    let crafted_snap = be.save_file(&snap)?;
+
+    let repo = Repository::new(&options, &backends)?
+        .open(&creds)?
+        .to_indexed()?;
+    let snap_expr = format!("{crafted_snap}:");
+
+    // --- operations; panics propagate to the case's catch_unwind
+    let check_error_count = repo.check(CheckOptions::default())?.0.len();
+
+    let ls_out: Result<Vec<String>, String> =
+        match repo.node_from_snapshot_path(&snap_expr, |_| true) {
+            Ok(node) => repo
+                .ls(&node, &TreeStreamerOptions::default())
+                .map(|entries| {
+                    entries
+                        .map(|e| {
+                            e.map_or_else(
+                                |e| format!("ERR {e}"),
+                                |(p, _)| p.to_string_lossy().into_owned(),
+                            )
+                        })
+                        .collect()
+                })
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+
+    let restore_out: Result<(), String> = (|| {
+        let dest_dir = tempdir().map_err(|e| e.to_string())?;
+        let node = repo
+            .node_from_snapshot_path(&snap_expr, |_| true)
+            .map_err(|e| e.to_string())?;
+        let dest = LocalDestination::new(dest_dir.path().to_str().expect("utf-8"), true, false)
+            .map_err(|e| e.to_string())?;
+        let opts = RestoreOptions::default();
+        let ls = repo
+            .ls(&node, &TreeStreamerOptions::default())
+            .map_err(|e| e.to_string())?;
+        let plan = repo
+            .prepare_restore(&opts, ls.clone(), &dest, false)
+            .map_err(|e| e.to_string())?;
+        repo.restore(plan, &opts, ls, &dest)
+            .map_err(|e| e.to_string())
+    })();
+
+    let repair_out = repo
+        .repair_snapshots(
+            &RepairSnapshotsOptions::default().delete(false),
+            repo.get_all_snapshots()?,
+            false,
+        )
+        .map_err(|e| e.to_string());
+
+    let short = |r: &Result<(), String>| match r {
+        Ok(()) => "ok".to_string(),
+        Err(e) => format!("err({:.70})", e.replace('\n', " ")),
+    };
+    Ok(format!(
+        "check_errors={} ls={} restore={} repair={}",
+        check_error_count,
+        ls_out.as_ref().map_or_else(
+            |e| format!("err({:.50})", e.replace('\n', " ")),
+            |v| format!("{} entries", v.len())
+        ),
+        short(&restore_out),
+        short(&repair_out),
+    ))
+}
