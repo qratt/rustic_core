@@ -1,0 +1,79 @@
+--- crates/core/src/commands/repair/index.rs
++++ replace PackChecker::check_pack -> (IndexFile, bool) with (Default::default(), false)
+@@ -247,75 +247,17 @@
+             packs,
+             packs_to_read: Vec::new(),
+             seen: HashMap::new(),
+             promoted: HashSet::new(),
+         })
+     }
+ 
+     fn check_pack(&mut self, indexfile: IndexFile, read_all: bool) -> (IndexFile, bool) {
+-        let mut new_index = IndexFile::default();
+-        let mut changed = false;
+-        for p in indexfile.all_packs() {
+-            let index_size = p.pack_size();
+-            let id = p.id;
+-            match self.packs.remove(&id) {
+-                None => match self.seen.get(&id) {
+-                    // not in the backend, or a duplicate live/marked entry of
+-                    // a pack already kept from another index file: drop.
+-                    // Exception: a live entry after a marked one is kept and
+-                    // promotes the id (the live entry wins, #697) - dropping
+-                    // it would remove every blob of the pack from the index.
+-                    Some(IndexMarkType::None) | None => {
+-                        debug!("removing non-existing pack {id} from index");
+-                        changed = true;
+-                    }
+-                    Some(_) if p.mark == IndexMarkType::None => {
+-                        debug!("promoting live entry of pack {id} over marked one");
+-                        _ = self.promoted.insert(id);
+-                        new_index.add(p);
+-                        changed = true;
+-                    }
+-                    Some(_) => {
+-                        debug!("removing duplicate marked pack {id} from index");
+-                        changed = true;
+-                    }
+-                },
+-                Some(size) => {
+-                    _ = self.seen.insert(id, p.mark);
+-                    if index_size != size {
+-                        info!(
+-                            "pack {id}: size computed by index: {index_size}, actual size: {size}, will re-read header"
+-                        );
+-                    }
+-
+-                    if index_size != size || read_all {
+-                        // pack exists, but sizes do not match or we want to read all pack files
+-                        self.packs_to_read.push((
+-                            id,
+-                            Some(PackHeaderRef::from_index_pack(&p).size()),
+-                            size,
+-                            // Keep the original entry for the "header unreadable but sizes
+-                            // match" case (dormant header damage): dropping it would turn a
+-                            // fully recoverable repo into loss under --read-all. None when
+-                            // sizes mismatch (torn pack — the entry must go).
+-                            if index_size == size {
+-                                Some(p.clone())
+-                            } else {
+-                                None
+-                            },
+-                        ));
+-                        changed = true;
+-                    } else {
+-                        new_index.add(p);
+-                    }
+-                }
+-            }
+-        }
+-        (new_index, changed)
++        (Default::default(), false) /* ~ changed by cargo-mutants ~ */
+     }
+ 
+     fn into_pack_to_read(mut self) -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> {
+         // add packs which are listed but not contained in the index
+         self.packs_to_read.extend(
+             self.packs
+                 .into_iter()
+                 .map(|(id, size)| (id, None, size, None)),

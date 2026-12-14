@@ -1,0 +1,1570 @@
+[
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace repair_index -> RusticResult<()> with RusticResult::new()\n@@ -44,188 +44,17 @@\n // command flow past the 100-line lint threshold; splitting would only move\n // code between helpers.\n #[allow(clippy::too_many_lines)]\n pub(crate) fn repair_index<S: Open>(\n     repo: &Repository<S>,\n     opts: RepairIndexOptions,\n     dry_run: bool,\n ) -> RusticResult<()> {\n-    if repo.config().append_only == Some(true) {\n-        return Err(RusticError::new(\n-            ErrorKind::AppendOnly,\n-            \"Repairing the index is not allowed in append-only repositories. Please disable append-only mode first, if you know what you are doing. Aborting.\",\n-        ));\n-    }\n-\n-    let be = repo.dbe();\n-    let mut checker = PackChecker::new(repo)?;\n-    let mut ids: Vec<IndexId> = Vec::new();\n-    let mut buffers: Vec<(IndexFile, bool)> = Vec::new();\n-    // Pack marks (deletion grace / recovery state) are index metadata, not\n-    // pack data: rebuilding the index must not cancel them.\n-    let mut marks: HashMap<PackId, IndexMarkType> = HashMap::new();\n-    // pack timestamps live on the index entries; the rebuild re-reads headers\n-    // and must carry them over, else marked packs lose their grace timestamp\n-    // (check then reports \"No time is set\")\n-    let mut times: HashMap<PackId, jiff::Timestamp> = HashMap::new();\n-    let p = repo.progress_counter(\"reading index...\");\n-    let index_ids: Vec<IndexId> = be\n-        .list(FileType::Index)?\n-        .into_iter()\n-        .map(IndexId::from)\n-        .collect();\n-    p.set_length(index_ids.len());\n-    for index_id in index_ids {\n-        // An undecryptable index file must not abort repair: the packs still\n-        // hold every blob and the rebuild below re-derives the entries\n-        // (restic's repair index rebuilds over damaged indexes likewise).\n-        let index = match be.get_file::<IndexFile>(&index_id) {\n-            Ok(index) => index,\n-            Err(err) => {\n-                warn!(\n-                    \"unreadable index file {index_id}, removed and rebuilt from packs during repair: {err}\"\n-                );\n-                // drop the unreadable file: its entries are re-derived from\n-                // the packs below, and leaving it would fail every later load\n-                be.remove(FileType::Index, &index_id, true)?;\n-                p.inc(1);\n-                continue;\n-            }\n-        };\n-        // `mark` is serde-skipped: it exists only as list membership and is\n-        // materialized per list here (mirrors IndexFile::all_packs)\n-        for (pk, mark_of) in index\n-            .packs\n-            .iter()\n-            .map(|p| (p, IndexMarkType::None))\n-            .chain(\n-                index\n-                    .packs_to_delete\n-                    .iter()\n-                    .map(|p| (p, IndexMarkType::Delete)),\n-            )\n-            .chain(\n-                index\n-                    .packs_to_recover\n-                    .iter()\n-                    .map(|p| (p, IndexMarkType::Recover)),\n-            )\n-        {\n-            // prefer the marked entry: the same pack can appear live in one\n-            // index file and marked in another (interrupted-prune state)\n-            let mark = marks.entry(pk.id).or_insert(IndexMarkType::None);\n-            if mark_of != IndexMarkType::None && *mark == IndexMarkType::None {\n-                *mark = mark_of;\n-            }\n-            if let Some(t) = pk.time {\n-                if mark_of == IndexMarkType::None {\n-                    _ = times.entry(pk.id).or_insert(t);\n-                } else {\n-                    // check reads the marked list for the grace timestamp;\n-                    // if the two entries disagree, the marked time wins\n-                    _ = times.insert(pk.id, t);\n-                }\n-            }\n-        }\n-        let (new_index, changed) = checker.check_pack(index, opts.read_all);\n-        ids.push(index_id);\n-        buffers.push((new_index, changed));\n-    }\n-    checker.resolve_promotions(&mut buffers);\n-    p.finish();\n-    for ((new_index, changed), index_id) in buffers.into_iter().zip(ids) {\n-        match (changed, dry_run) {\n-            (true, true) => info!(\"would have modified index file {index_id}\"),\n-            (true, false) => {\n-                if !new_index.is_empty() {\n-                    _ = be.save_file(&new_index)?;\n-                }\n-                be.remove(FileType::Index, &index_id, true)?;\n-            }\n-            (false, _) => {} // nothing to do\n-        }\n-    }\n-\n-    let pack_read_header = checker.into_pack_to_read();\n-    repo.warm_up_wait(pack_read_header.iter().map(|(id, _, _, _)| *id))?;\n-\n-    let indexer = Indexer::new(be.clone()).into_shared();\n-    let p = repo.progress_counter(\"reading pack headers\");\n-\n-    p.set_length(pack_read_header.len());\n-    let mut dropped_headers: Vec<PackId> = Vec::new();\n-    for (id, size_hint, packsize, original) in pack_read_header {\n-        debug!(\"reading pack {id}...\");\n-        match PackHeader::from_file(be, id, size_hint, packsize) {\n-            Err(err) => {\n-                // Sizes match but the header is unreadable: dormant header damage —\n-                // the payload is likely intact and the header is redundant for normal\n-                // operations. Keep the index entry instead of dropping it (dropping\n-                // turns a fully recoverable repo into exit-0 loss under --read-all).\n-                // Verify integrity with 'check --read-data'.\n-                if let Some(orig) = original {\n-                    if dry_run {\n-                        info!(\n-                            \"would have kept index entry for pack {id} (header unreadable, sizes match)\"\n-                        );\n-                    } else {\n-                        warn!(\n-                            \"error reading pack {id} header (-> keeping index entry, sizes match): {}\",\n-                            err.display_log()\n-                        );\n-                        indexer.write().unwrap().add(orig)?;\n-                    }\n-                } else {\n-                    warn!(\n-                        \"error reading pack {id} (-> removing from index): {}\",\n-                        err.display_log()\n-                    );\n-                    dropped_headers.push(id);\n-                }\n-            }\n-            Ok(header) => {\n-                let pack = IndexPack {\n-                    blobs: header.into_blobs(),\n-                    id,\n-                    mark: marks.get(&id).copied().unwrap_or_default(),\n-                    time: times.get(&id).copied(),\n-                    ..Default::default()\n-                };\n-                if !dry_run {\n-                    // keep the pack's mark: losing it would cancel the\n-                    // prune deletion grace period (keep_marked)\n-                    indexer.write().unwrap().add(pack)?;\n-                }\n-            }\n-        }\n-        p.inc(1);\n-    }\n-    indexer.write().unwrap().finalize()?;\n-    p.finish();\n-\n-    if !dry_run && !dropped_headers.is_empty() {\n-        let mut ids: Vec<String> = dropped_headers.iter().map(ToString::to_string).collect();\n-        let total = ids.len();\n-        ids.truncate(10);\n-        warn!(\n-            \"repair index dropped {total} pack(s) with unreadable headers from the index; \\\n-             snapshots or trees referencing them are now unreachable (check/restore will fail \\\n-             with 'blob ... is missing in index'). If the pack payloads are intact, copying to \\\n-             a fresh repository ('rustic copy') recovers the data. Dropped: {}{}\",\n-            ids.join(\", \"),\n-            if total > 10 {\n-                format!(\" (showing 10 of {total})\")\n-            } else {\n-                String::new()\n-            }\n-        );\n-    }\n-\n-    Ok(())\n+    RusticResult::new() /* ~ changed by cargo-mutants ~ */\n }\n \n struct PackChecker {\n     packs: HashMap<PackId, u32>,\n     packs_to_read: Vec<(PackId, Option<u32>, u32, Option<IndexPack>)>,\n     /// pack id -> mark of the entry kept for it (first index file wins)\n     seen: HashMap<PackId, IndexMarkType>,\n     /// ids whose live entry arrived after a marked one (see `resolve_promotions`)\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "repair_index",
+      "return_type": "-> RusticResult<()>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 224
+        },
+        "start": {
+          "column": 1,
+          "line": 32
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/commands/repair/index.rs:52:5: replace repair_index -> RusticResult<()> with RusticResult::new()",
+    "package": "rustic_core",
+    "replacement": "RusticResult::new()",
+    "span": {
+      "end": {
+        "column": 11,
+        "line": 223
+      },
+      "start": {
+        "column": 5,
+        "line": 52
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace repair_index -> RusticResult<()> with RusticResult::from_iter([()])\n@@ -44,188 +44,17 @@\n // command flow past the 100-line lint threshold; splitting would only move\n // code between helpers.\n #[allow(clippy::too_many_lines)]\n pub(crate) fn repair_index<S: Open>(\n     repo: &Repository<S>,\n     opts: RepairIndexOptions,\n     dry_run: bool,\n ) -> RusticResult<()> {\n-    if repo.config().append_only == Some(true) {\n-        return Err(RusticError::new(\n-            ErrorKind::AppendOnly,\n-            \"Repairing the index is not allowed in append-only repositories. Please disable append-only mode first, if you know what you are doing. Aborting.\",\n-        ));\n-    }\n-\n-    let be = repo.dbe();\n-    let mut checker = PackChecker::new(repo)?;\n-    let mut ids: Vec<IndexId> = Vec::new();\n-    let mut buffers: Vec<(IndexFile, bool)> = Vec::new();\n-    // Pack marks (deletion grace / recovery state) are index metadata, not\n-    // pack data: rebuilding the index must not cancel them.\n-    let mut marks: HashMap<PackId, IndexMarkType> = HashMap::new();\n-    // pack timestamps live on the index entries; the rebuild re-reads headers\n-    // and must carry them over, else marked packs lose their grace timestamp\n-    // (check then reports \"No time is set\")\n-    let mut times: HashMap<PackId, jiff::Timestamp> = HashMap::new();\n-    let p = repo.progress_counter(\"reading index...\");\n-    let index_ids: Vec<IndexId> = be\n-        .list(FileType::Index)?\n-        .into_iter()\n-        .map(IndexId::from)\n-        .collect();\n-    p.set_length(index_ids.len());\n-    for index_id in index_ids {\n-        // An undecryptable index file must not abort repair: the packs still\n-        // hold every blob and the rebuild below re-derives the entries\n-        // (restic's repair index rebuilds over damaged indexes likewise).\n-        let index = match be.get_file::<IndexFile>(&index_id) {\n-            Ok(index) => index,\n-            Err(err) => {\n-                warn!(\n-                    \"unreadable index file {index_id}, removed and rebuilt from packs during repair: {err}\"\n-                );\n-                // drop the unreadable file: its entries are re-derived from\n-                // the packs below, and leaving it would fail every later load\n-                be.remove(FileType::Index, &index_id, true)?;\n-                p.inc(1);\n-                continue;\n-            }\n-        };\n-        // `mark` is serde-skipped: it exists only as list membership and is\n-        // materialized per list here (mirrors IndexFile::all_packs)\n-        for (pk, mark_of) in index\n-            .packs\n-            .iter()\n-            .map(|p| (p, IndexMarkType::None))\n-            .chain(\n-                index\n-                    .packs_to_delete\n-                    .iter()\n-                    .map(|p| (p, IndexMarkType::Delete)),\n-            )\n-            .chain(\n-                index\n-                    .packs_to_recover\n-                    .iter()\n-                    .map(|p| (p, IndexMarkType::Recover)),\n-            )\n-        {\n-            // prefer the marked entry: the same pack can appear live in one\n-            // index file and marked in another (interrupted-prune state)\n-            let mark = marks.entry(pk.id).or_insert(IndexMarkType::None);\n-            if mark_of != IndexMarkType::None && *mark == IndexMarkType::None {\n-                *mark = mark_of;\n-            }\n-            if let Some(t) = pk.time {\n-                if mark_of == IndexMarkType::None {\n-                    _ = times.entry(pk.id).or_insert(t);\n-                } else {\n-                    // check reads the marked list for the grace timestamp;\n-                    // if the two entries disagree, the marked time wins\n-                    _ = times.insert(pk.id, t);\n-                }\n-            }\n-        }\n-        let (new_index, changed) = checker.check_pack(index, opts.read_all);\n-        ids.push(index_id);\n-        buffers.push((new_index, changed));\n-    }\n-    checker.resolve_promotions(&mut buffers);\n-    p.finish();\n-    for ((new_index, changed), index_id) in buffers.into_iter().zip(ids) {\n-        match (changed, dry_run) {\n-            (true, true) => info!(\"would have modified index file {index_id}\"),\n-            (true, false) => {\n-                if !new_index.is_empty() {\n-                    _ = be.save_file(&new_index)?;\n-                }\n-                be.remove(FileType::Index, &index_id, true)?;\n-            }\n-            (false, _) => {} // nothing to do\n-        }\n-    }\n-\n-    let pack_read_header = checker.into_pack_to_read();\n-    repo.warm_up_wait(pack_read_header.iter().map(|(id, _, _, _)| *id))?;\n-\n-    let indexer = Indexer::new(be.clone()).into_shared();\n-    let p = repo.progress_counter(\"reading pack headers\");\n-\n-    p.set_length(pack_read_header.len());\n-    let mut dropped_headers: Vec<PackId> = Vec::new();\n-    for (id, size_hint, packsize, original) in pack_read_header {\n-        debug!(\"reading pack {id}...\");\n-        match PackHeader::from_file(be, id, size_hint, packsize) {\n-            Err(err) => {\n-                // Sizes match but the header is unreadable: dormant header damage —\n-                // the payload is likely intact and the header is redundant for normal\n-                // operations. Keep the index entry instead of dropping it (dropping\n-                // turns a fully recoverable repo into exit-0 loss under --read-all).\n-                // Verify integrity with 'check --read-data'.\n-                if let Some(orig) = original {\n-                    if dry_run {\n-                        info!(\n-                            \"would have kept index entry for pack {id} (header unreadable, sizes match)\"\n-                        );\n-                    } else {\n-                        warn!(\n-                            \"error reading pack {id} header (-> keeping index entry, sizes match): {}\",\n-                            err.display_log()\n-                        );\n-                        indexer.write().unwrap().add(orig)?;\n-                    }\n-                } else {\n-                    warn!(\n-                        \"error reading pack {id} (-> removing from index): {}\",\n-                        err.display_log()\n-                    );\n-                    dropped_headers.push(id);\n-                }\n-            }\n-            Ok(header) => {\n-                let pack = IndexPack {\n-                    blobs: header.into_blobs(),\n-                    id,\n-                    mark: marks.get(&id).copied().unwrap_or_default(),\n-                    time: times.get(&id).copied(),\n-                    ..Default::default()\n-                };\n-                if !dry_run {\n-                    // keep the pack's mark: losing it would cancel the\n-                    // prune deletion grace period (keep_marked)\n-                    indexer.write().unwrap().add(pack)?;\n-                }\n-            }\n-        }\n-        p.inc(1);\n-    }\n-    indexer.write().unwrap().finalize()?;\n-    p.finish();\n-\n-    if !dry_run && !dropped_headers.is_empty() {\n-        let mut ids: Vec<String> = dropped_headers.iter().map(ToString::to_string).collect();\n-        let total = ids.len();\n-        ids.truncate(10);\n-        warn!(\n-            \"repair index dropped {total} pack(s) with unreadable headers from the index; \\\n-             snapshots or trees referencing them are now unreachable (check/restore will fail \\\n-             with 'blob ... is missing in index'). If the pack payloads are intact, copying to \\\n-             a fresh repository ('rustic copy') recovers the data. Dropped: {}{}\",\n-            ids.join(\", \"),\n-            if total > 10 {\n-                format!(\" (showing 10 of {total})\")\n-            } else {\n-                String::new()\n-            }\n-        );\n-    }\n-\n-    Ok(())\n+    RusticResult::from_iter([()]) /* ~ changed by cargo-mutants ~ */\n }\n \n struct PackChecker {\n     packs: HashMap<PackId, u32>,\n     packs_to_read: Vec<(PackId, Option<u32>, u32, Option<IndexPack>)>,\n     /// pack id -> mark of the entry kept for it (first index file wins)\n     seen: HashMap<PackId, IndexMarkType>,\n     /// ids whose live entry arrived after a marked one (see `resolve_promotions`)\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "repair_index",
+      "return_type": "-> RusticResult<()>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 224
+        },
+        "start": {
+          "column": 1,
+          "line": 32
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/commands/repair/index.rs:52:5: replace repair_index -> RusticResult<()> with RusticResult::from_iter([()])",
+    "package": "rustic_core",
+    "replacement": "RusticResult::from_iter([()])",
+    "span": {
+      "end": {
+        "column": 11,
+        "line": 223
+      },
+      "start": {
+        "column": 5,
+        "line": 52
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace repair_index -> RusticResult<()> with RusticResult::new(())\n@@ -44,188 +44,17 @@\n // command flow past the 100-line lint threshold; splitting would only move\n // code between helpers.\n #[allow(clippy::too_many_lines)]\n pub(crate) fn repair_index<S: Open>(\n     repo: &Repository<S>,\n     opts: RepairIndexOptions,\n     dry_run: bool,\n ) -> RusticResult<()> {\n-    if repo.config().append_only == Some(true) {\n-        return Err(RusticError::new(\n-            ErrorKind::AppendOnly,\n-            \"Repairing the index is not allowed in append-only repositories. Please disable append-only mode first, if you know what you are doing. Aborting.\",\n-        ));\n-    }\n-\n-    let be = repo.dbe();\n-    let mut checker = PackChecker::new(repo)?;\n-    let mut ids: Vec<IndexId> = Vec::new();\n-    let mut buffers: Vec<(IndexFile, bool)> = Vec::new();\n-    // Pack marks (deletion grace / recovery state) are index metadata, not\n-    // pack data: rebuilding the index must not cancel them.\n-    let mut marks: HashMap<PackId, IndexMarkType> = HashMap::new();\n-    // pack timestamps live on the index entries; the rebuild re-reads headers\n-    // and must carry them over, else marked packs lose their grace timestamp\n-    // (check then reports \"No time is set\")\n-    let mut times: HashMap<PackId, jiff::Timestamp> = HashMap::new();\n-    let p = repo.progress_counter(\"reading index...\");\n-    let index_ids: Vec<IndexId> = be\n-        .list(FileType::Index)?\n-        .into_iter()\n-        .map(IndexId::from)\n-        .collect();\n-    p.set_length(index_ids.len());\n-    for index_id in index_ids {\n-        // An undecryptable index file must not abort repair: the packs still\n-        // hold every blob and the rebuild below re-derives the entries\n-        // (restic's repair index rebuilds over damaged indexes likewise).\n-        let index = match be.get_file::<IndexFile>(&index_id) {\n-            Ok(index) => index,\n-            Err(err) => {\n-                warn!(\n-                    \"unreadable index file {index_id}, removed and rebuilt from packs during repair: {err}\"\n-                );\n-                // drop the unreadable file: its entries are re-derived from\n-                // the packs below, and leaving it would fail every later load\n-                be.remove(FileType::Index, &index_id, true)?;\n-                p.inc(1);\n-                continue;\n-            }\n-        };\n-        // `mark` is serde-skipped: it exists only as list membership and is\n-        // materialized per list here (mirrors IndexFile::all_packs)\n-        for (pk, mark_of) in index\n-            .packs\n-            .iter()\n-            .map(|p| (p, IndexMarkType::None))\n-            .chain(\n-                index\n-                    .packs_to_delete\n-                    .iter()\n-                    .map(|p| (p, IndexMarkType::Delete)),\n-            )\n-            .chain(\n-                index\n-                    .packs_to_recover\n-                    .iter()\n-                    .map(|p| (p, IndexMarkType::Recover)),\n-            )\n-        {\n-            // prefer the marked entry: the same pack can appear live in one\n-            // index file and marked in another (interrupted-prune state)\n-            let mark = marks.entry(pk.id).or_insert(IndexMarkType::None);\n-            if mark_of != IndexMarkType::None && *mark == IndexMarkType::None {\n-                *mark = mark_of;\n-            }\n-            if let Some(t) = pk.time {\n-                if mark_of == IndexMarkType::None {\n-                    _ = times.entry(pk.id).or_insert(t);\n-                } else {\n-                    // check reads the marked list for the grace timestamp;\n-                    // if the two entries disagree, the marked time wins\n-                    _ = times.insert(pk.id, t);\n-                }\n-            }\n-        }\n-        let (new_index, changed) = checker.check_pack(index, opts.read_all);\n-        ids.push(index_id);\n-        buffers.push((new_index, changed));\n-    }\n-    checker.resolve_promotions(&mut buffers);\n-    p.finish();\n-    for ((new_index, changed), index_id) in buffers.into_iter().zip(ids) {\n-        match (changed, dry_run) {\n-            (true, true) => info!(\"would have modified index file {index_id}\"),\n-            (true, false) => {\n-                if !new_index.is_empty() {\n-                    _ = be.save_file(&new_index)?;\n-                }\n-                be.remove(FileType::Index, &index_id, true)?;\n-            }\n-            (false, _) => {} // nothing to do\n-        }\n-    }\n-\n-    let pack_read_header = checker.into_pack_to_read();\n-    repo.warm_up_wait(pack_read_header.iter().map(|(id, _, _, _)| *id))?;\n-\n-    let indexer = Indexer::new(be.clone()).into_shared();\n-    let p = repo.progress_counter(\"reading pack headers\");\n-\n-    p.set_length(pack_read_header.len());\n-    let mut dropped_headers: Vec<PackId> = Vec::new();\n-    for (id, size_hint, packsize, original) in pack_read_header {\n-        debug!(\"reading pack {id}...\");\n-        match PackHeader::from_file(be, id, size_hint, packsize) {\n-            Err(err) => {\n-                // Sizes match but the header is unreadable: dormant header damage —\n-                // the payload is likely intact and the header is redundant for normal\n-                // operations. Keep the index entry instead of dropping it (dropping\n-                // turns a fully recoverable repo into exit-0 loss under --read-all).\n-                // Verify integrity with 'check --read-data'.\n-                if let Some(orig) = original {\n-                    if dry_run {\n-                        info!(\n-                            \"would have kept index entry for pack {id} (header unreadable, sizes match)\"\n-                        );\n-                    } else {\n-                        warn!(\n-                            \"error reading pack {id} header (-> keeping index entry, sizes match): {}\",\n-                            err.display_log()\n-                        );\n-                        indexer.write().unwrap().add(orig)?;\n-                    }\n-                } else {\n-                    warn!(\n-                        \"error reading pack {id} (-> removing from index): {}\",\n-                        err.display_log()\n-                    );\n-                    dropped_headers.push(id);\n-                }\n-            }\n-            Ok(header) => {\n-                let pack = IndexPack {\n-                    blobs: header.into_blobs(),\n-                    id,\n-                    mark: marks.get(&id).copied().unwrap_or_default(),\n-                    time: times.get(&id).copied(),\n-                    ..Default::default()\n-                };\n-                if !dry_run {\n-                    // keep the pack's mark: losing it would cancel the\n-                    // prune deletion grace period (keep_marked)\n-                    indexer.write().unwrap().add(pack)?;\n-                }\n-            }\n-        }\n-        p.inc(1);\n-    }\n-    indexer.write().unwrap().finalize()?;\n-    p.finish();\n-\n-    if !dry_run && !dropped_headers.is_empty() {\n-        let mut ids: Vec<String> = dropped_headers.iter().map(ToString::to_string).collect();\n-        let total = ids.len();\n-        ids.truncate(10);\n-        warn!(\n-            \"repair index dropped {total} pack(s) with unreadable headers from the index; \\\n-             snapshots or trees referencing them are now unreachable (check/restore will fail \\\n-             with 'blob ... is missing in index'). If the pack payloads are intact, copying to \\\n-             a fresh repository ('rustic copy') recovers the data. Dropped: {}{}\",\n-            ids.join(\", \"),\n-            if total > 10 {\n-                format!(\" (showing 10 of {total})\")\n-            } else {\n-                String::new()\n-            }\n-        );\n-    }\n-\n-    Ok(())\n+    RusticResult::new(()) /* ~ changed by cargo-mutants ~ */\n }\n \n struct PackChecker {\n     packs: HashMap<PackId, u32>,\n     packs_to_read: Vec<(PackId, Option<u32>, u32, Option<IndexPack>)>,\n     /// pack id -> mark of the entry kept for it (first index file wins)\n     seen: HashMap<PackId, IndexMarkType>,\n     /// ids whose live entry arrived after a marked one (see `resolve_promotions`)\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "repair_index",
+      "return_type": "-> RusticResult<()>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 224
+        },
+        "start": {
+          "column": 1,
+          "line": 32
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/commands/repair/index.rs:52:5: replace repair_index -> RusticResult<()> with RusticResult::new(())",
+    "package": "rustic_core",
+    "replacement": "RusticResult::new(())",
+    "span": {
+      "end": {
+        "column": 11,
+        "line": 223
+      },
+      "start": {
+        "column": 5,
+        "line": 52
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace repair_index -> RusticResult<()> with RusticResult::from(())\n@@ -44,188 +44,17 @@\n // command flow past the 100-line lint threshold; splitting would only move\n // code between helpers.\n #[allow(clippy::too_many_lines)]\n pub(crate) fn repair_index<S: Open>(\n     repo: &Repository<S>,\n     opts: RepairIndexOptions,\n     dry_run: bool,\n ) -> RusticResult<()> {\n-    if repo.config().append_only == Some(true) {\n-        return Err(RusticError::new(\n-            ErrorKind::AppendOnly,\n-            \"Repairing the index is not allowed in append-only repositories. Please disable append-only mode first, if you know what you are doing. Aborting.\",\n-        ));\n-    }\n-\n-    let be = repo.dbe();\n-    let mut checker = PackChecker::new(repo)?;\n-    let mut ids: Vec<IndexId> = Vec::new();\n-    let mut buffers: Vec<(IndexFile, bool)> = Vec::new();\n-    // Pack marks (deletion grace / recovery state) are index metadata, not\n-    // pack data: rebuilding the index must not cancel them.\n-    let mut marks: HashMap<PackId, IndexMarkType> = HashMap::new();\n-    // pack timestamps live on the index entries; the rebuild re-reads headers\n-    // and must carry them over, else marked packs lose their grace timestamp\n-    // (check then reports \"No time is set\")\n-    let mut times: HashMap<PackId, jiff::Timestamp> = HashMap::new();\n-    let p = repo.progress_counter(\"reading index...\");\n-    let index_ids: Vec<IndexId> = be\n-        .list(FileType::Index)?\n-        .into_iter()\n-        .map(IndexId::from)\n-        .collect();\n-    p.set_length(index_ids.len());\n-    for index_id in index_ids {\n-        // An undecryptable index file must not abort repair: the packs still\n-        // hold every blob and the rebuild below re-derives the entries\n-        // (restic's repair index rebuilds over damaged indexes likewise).\n-        let index = match be.get_file::<IndexFile>(&index_id) {\n-            Ok(index) => index,\n-            Err(err) => {\n-                warn!(\n-                    \"unreadable index file {index_id}, removed and rebuilt from packs during repair: {err}\"\n-                );\n-                // drop the unreadable file: its entries are re-derived from\n-                // the packs below, and leaving it would fail every later load\n-                be.remove(FileType::Index, &index_id, true)?;\n-                p.inc(1);\n-                continue;\n-            }\n-        };\n-        // `mark` is serde-skipped: it exists only as list membership and is\n-        // materialized per list here (mirrors IndexFile::all_packs)\n-        for (pk, mark_of) in index\n-            .packs\n-            .iter()\n-            .map(|p| (p, IndexMarkType::None))\n-            .chain(\n-                index\n-                    .packs_to_delete\n-                    .iter()\n-                    .map(|p| (p, IndexMarkType::Delete)),\n-            )\n-            .chain(\n-                index\n-                    .packs_to_recover\n-                    .iter()\n-                    .map(|p| (p, IndexMarkType::Recover)),\n-            )\n-        {\n-            // prefer the marked entry: the same pack can appear live in one\n-            // index file and marked in another (interrupted-prune state)\n-            let mark = marks.entry(pk.id).or_insert(IndexMarkType::None);\n-            if mark_of != IndexMarkType::None && *mark == IndexMarkType::None {\n-                *mark = mark_of;\n-            }\n-            if let Some(t) = pk.time {\n-                if mark_of == IndexMarkType::None {\n-                    _ = times.entry(pk.id).or_insert(t);\n-                } else {\n-                    // check reads the marked list for the grace timestamp;\n-                    // if the two entries disagree, the marked time wins\n-                    _ = times.insert(pk.id, t);\n-                }\n-            }\n-        }\n-        let (new_index, changed) = checker.check_pack(index, opts.read_all);\n-        ids.push(index_id);\n-        buffers.push((new_index, changed));\n-    }\n-    checker.resolve_promotions(&mut buffers);\n-    p.finish();\n-    for ((new_index, changed), index_id) in buffers.into_iter().zip(ids) {\n-        match (changed, dry_run) {\n-            (true, true) => info!(\"would have modified index file {index_id}\"),\n-            (true, false) => {\n-                if !new_index.is_empty() {\n-                    _ = be.save_file(&new_index)?;\n-                }\n-                be.remove(FileType::Index, &index_id, true)?;\n-            }\n-            (false, _) => {} // nothing to do\n-        }\n-    }\n-\n-    let pack_read_header = checker.into_pack_to_read();\n-    repo.warm_up_wait(pack_read_header.iter().map(|(id, _, _, _)| *id))?;\n-\n-    let indexer = Indexer::new(be.clone()).into_shared();\n-    let p = repo.progress_counter(\"reading pack headers\");\n-\n-    p.set_length(pack_read_header.len());\n-    let mut dropped_headers: Vec<PackId> = Vec::new();\n-    for (id, size_hint, packsize, original) in pack_read_header {\n-        debug!(\"reading pack {id}...\");\n-        match PackHeader::from_file(be, id, size_hint, packsize) {\n-            Err(err) => {\n-                // Sizes match but the header is unreadable: dormant header damage —\n-                // the payload is likely intact and the header is redundant for normal\n-                // operations. Keep the index entry instead of dropping it (dropping\n-                // turns a fully recoverable repo into exit-0 loss under --read-all).\n-                // Verify integrity with 'check --read-data'.\n-                if let Some(orig) = original {\n-                    if dry_run {\n-                        info!(\n-                            \"would have kept index entry for pack {id} (header unreadable, sizes match)\"\n-                        );\n-                    } else {\n-                        warn!(\n-                            \"error reading pack {id} header (-> keeping index entry, sizes match): {}\",\n-                            err.display_log()\n-                        );\n-                        indexer.write().unwrap().add(orig)?;\n-                    }\n-                } else {\n-                    warn!(\n-                        \"error reading pack {id} (-> removing from index): {}\",\n-                        err.display_log()\n-                    );\n-                    dropped_headers.push(id);\n-                }\n-            }\n-            Ok(header) => {\n-                let pack = IndexPack {\n-                    blobs: header.into_blobs(),\n-                    id,\n-                    mark: marks.get(&id).copied().unwrap_or_default(),\n-                    time: times.get(&id).copied(),\n-                    ..Default::default()\n-                };\n-                if !dry_run {\n-                    // keep the pack's mark: losing it would cancel the\n-                    // prune deletion grace period (keep_marked)\n-                    indexer.write().unwrap().add(pack)?;\n-                }\n-            }\n-        }\n-        p.inc(1);\n-    }\n-    indexer.write().unwrap().finalize()?;\n-    p.finish();\n-\n-    if !dry_run && !dropped_headers.is_empty() {\n-        let mut ids: Vec<String> = dropped_headers.iter().map(ToString::to_string).collect();\n-        let total = ids.len();\n-        ids.truncate(10);\n-        warn!(\n-            \"repair index dropped {total} pack(s) with unreadable headers from the index; \\\n-             snapshots or trees referencing them are now unreachable (check/restore will fail \\\n-             with 'blob ... is missing in index'). If the pack payloads are intact, copying to \\\n-             a fresh repository ('rustic copy') recovers the data. Dropped: {}{}\",\n-            ids.join(\", \"),\n-            if total > 10 {\n-                format!(\" (showing 10 of {total})\")\n-            } else {\n-                String::new()\n-            }\n-        );\n-    }\n-\n-    Ok(())\n+    RusticResult::from(()) /* ~ changed by cargo-mutants ~ */\n }\n \n struct PackChecker {\n     packs: HashMap<PackId, u32>,\n     packs_to_read: Vec<(PackId, Option<u32>, u32, Option<IndexPack>)>,\n     /// pack id -> mark of the entry kept for it (first index file wins)\n     seen: HashMap<PackId, IndexMarkType>,\n     /// ids whose live entry arrived after a marked one (see `resolve_promotions`)\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "repair_index",
+      "return_type": "-> RusticResult<()>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 224
+        },
+        "start": {
+          "column": 1,
+          "line": 32
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/commands/repair/index.rs:52:5: replace repair_index -> RusticResult<()> with RusticResult::from(())",
+    "package": "rustic_core",
+    "replacement": "RusticResult::from(())",
+    "span": {
+      "end": {
+        "column": 11,
+        "line": 223
+      },
+      "start": {
+        "column": 5,
+        "line": 52
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace == with != in repair_index\n@@ -44,17 +44,17 @@\n // command flow past the 100-line lint threshold; splitting would only move\n // code between helpers.\n #[allow(clippy::too_many_lines)]\n pub(crate) fn repair_index<S: Open>(\n     repo: &Repository<S>,\n     opts: RepairIndexOptions,\n     dry_run: bool,\n ) -> RusticResult<()> {\n-    if repo.config().append_only == Some(true) {\n+    if repo.config().append_only != /* ~ changed by cargo-mutants ~ */ Some(true) {\n         return Err(RusticError::new(\n             ErrorKind::AppendOnly,\n             \"Repairing the index is not allowed in append-only repositories. Please disable append-only mode first, if you know what you are doing. Aborting.\",\n         ));\n     }\n \n     let be = repo.dbe();\n     let mut checker = PackChecker::new(repo)?;\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "repair_index",
+      "return_type": "-> RusticResult<()>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 224
+        },
+        "start": {
+          "column": 1,
+          "line": 32
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "crates/core/src/commands/repair/index.rs:52:34: replace == with != in repair_index",
+    "package": "rustic_core",
+    "replacement": "!=",
+    "span": {
+      "end": {
+        "column": 36,
+        "line": 52
+      },
+      "start": {
+        "column": 34,
+        "line": 52
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace && with || in repair_index\n@@ -108,17 +108,17 @@\n                     .packs_to_recover\n                     .iter()\n                     .map(|p| (p, IndexMarkType::Recover)),\n             )\n         {\n             // prefer the marked entry: the same pack can appear live in one\n             // index file and marked in another (interrupted-prune state)\n             let mark = marks.entry(pk.id).or_insert(IndexMarkType::None);\n-            if mark_of != IndexMarkType::None && *mark == IndexMarkType::None {\n+            if mark_of != IndexMarkType::None || /* ~ changed by cargo-mutants ~ */ *mark == IndexMarkType::None {\n                 *mark = mark_of;\n             }\n             if let Some(t) = pk.time {\n                 if mark_of == IndexMarkType::None {\n                     _ = times.entry(pk.id).or_insert(t);\n                 } else {\n                     // check reads the marked list for the grace timestamp;\n                     // if the two entries disagree, the marked time wins\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "repair_index",
+      "return_type": "-> RusticResult<()>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 224
+        },
+        "start": {
+          "column": 1,
+          "line": 32
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "crates/core/src/commands/repair/index.rs:116:47: replace && with || in repair_index",
+    "package": "rustic_core",
+    "replacement": "||",
+    "span": {
+      "end": {
+        "column": 49,
+        "line": 116
+      },
+      "start": {
+        "column": 47,
+        "line": 116
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace != with == in repair_index\n@@ -108,17 +108,17 @@\n                     .packs_to_recover\n                     .iter()\n                     .map(|p| (p, IndexMarkType::Recover)),\n             )\n         {\n             // prefer the marked entry: the same pack can appear live in one\n             // index file and marked in another (interrupted-prune state)\n             let mark = marks.entry(pk.id).or_insert(IndexMarkType::None);\n-            if mark_of != IndexMarkType::None && *mark == IndexMarkType::None {\n+            if mark_of == /* ~ changed by cargo-mutants ~ */ IndexMarkType::None && *mark == IndexMarkType::None {\n                 *mark = mark_of;\n             }\n             if let Some(t) = pk.time {\n                 if mark_of == IndexMarkType::None {\n                     _ = times.entry(pk.id).or_insert(t);\n                 } else {\n                     // check reads the marked list for the grace timestamp;\n                     // if the two entries disagree, the marked time wins\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "repair_index",
+      "return_type": "-> RusticResult<()>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 224
+        },
+        "start": {
+          "column": 1,
+          "line": 32
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "crates/core/src/commands/repair/index.rs:116:24: replace != with == in repair_index",
+    "package": "rustic_core",
+    "replacement": "==",
+    "span": {
+      "end": {
+        "column": 26,
+        "line": 116
+      },
+      "start": {
+        "column": 24,
+        "line": 116
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace == with != in repair_index\n@@ -108,17 +108,17 @@\n                     .packs_to_recover\n                     .iter()\n                     .map(|p| (p, IndexMarkType::Recover)),\n             )\n         {\n             // prefer the marked entry: the same pack can appear live in one\n             // index file and marked in another (interrupted-prune state)\n             let mark = marks.entry(pk.id).or_insert(IndexMarkType::None);\n-            if mark_of != IndexMarkType::None && *mark == IndexMarkType::None {\n+            if mark_of != IndexMarkType::None && *mark != /* ~ changed by cargo-mutants ~ */ IndexMarkType::None {\n                 *mark = mark_of;\n             }\n             if let Some(t) = pk.time {\n                 if mark_of == IndexMarkType::None {\n                     _ = times.entry(pk.id).or_insert(t);\n                 } else {\n                     // check reads the marked list for the grace timestamp;\n                     // if the two entries disagree, the marked time wins\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "repair_index",
+      "return_type": "-> RusticResult<()>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 224
+        },
+        "start": {
+          "column": 1,
+          "line": 32
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "crates/core/src/commands/repair/index.rs:116:56: replace == with != in repair_index",
+    "package": "rustic_core",
+    "replacement": "!=",
+    "span": {
+      "end": {
+        "column": 58,
+        "line": 116
+      },
+      "start": {
+        "column": 56,
+        "line": 116
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace == with != in repair_index\n@@ -112,17 +112,17 @@\n         {\n             // prefer the marked entry: the same pack can appear live in one\n             // index file and marked in another (interrupted-prune state)\n             let mark = marks.entry(pk.id).or_insert(IndexMarkType::None);\n             if mark_of != IndexMarkType::None && *mark == IndexMarkType::None {\n                 *mark = mark_of;\n             }\n             if let Some(t) = pk.time {\n-                if mark_of == IndexMarkType::None {\n+                if mark_of != /* ~ changed by cargo-mutants ~ */ IndexMarkType::None {\n                     _ = times.entry(pk.id).or_insert(t);\n                 } else {\n                     // check reads the marked list for the grace timestamp;\n                     // if the two entries disagree, the marked time wins\n                     _ = times.insert(pk.id, t);\n                 }\n             }\n         }\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "repair_index",
+      "return_type": "-> RusticResult<()>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 224
+        },
+        "start": {
+          "column": 1,
+          "line": 32
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "crates/core/src/commands/repair/index.rs:120:28: replace == with != in repair_index",
+    "package": "rustic_core",
+    "replacement": "!=",
+    "span": {
+      "end": {
+        "column": 30,
+        "line": 120
+      },
+      "start": {
+        "column": 28,
+        "line": 120
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ delete ! in repair_index\n@@ -131,17 +131,17 @@\n         buffers.push((new_index, changed));\n     }\n     checker.resolve_promotions(&mut buffers);\n     p.finish();\n     for ((new_index, changed), index_id) in buffers.into_iter().zip(ids) {\n         match (changed, dry_run) {\n             (true, true) => info!(\"would have modified index file {index_id}\"),\n             (true, false) => {\n-                if !new_index.is_empty() {\n+                if  /* ~ changed by cargo-mutants ~ */new_index.is_empty() {\n                     _ = be.save_file(&new_index)?;\n                 }\n                 be.remove(FileType::Index, &index_id, true)?;\n             }\n             (false, _) => {} // nothing to do\n         }\n     }\n \n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "repair_index",
+      "return_type": "-> RusticResult<()>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 224
+        },
+        "start": {
+          "column": 1,
+          "line": 32
+        }
+      }
+    },
+    "genre": "UnaryOperator",
+    "name": "crates/core/src/commands/repair/index.rs:139:20: delete ! in repair_index",
+    "package": "rustic_core",
+    "replacement": "",
+    "span": {
+      "end": {
+        "column": 21,
+        "line": 139
+      },
+      "start": {
+        "column": 20,
+        "line": 139
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ delete field blobs from struct IndexPack expression in repair_index\n@@ -179,17 +179,17 @@\n                         \"error reading pack {id} (-> removing from index): {}\",\n                         err.display_log()\n                     );\n                     dropped_headers.push(id);\n                 }\n             }\n             Ok(header) => {\n                 let pack = IndexPack {\n-                    blobs: header.into_blobs(),\n+                     /* ~ changed by cargo-mutants ~ */\n                     id,\n                     mark: marks.get(&id).copied().unwrap_or_default(),\n                     time: times.get(&id).copied(),\n                     ..Default::default()\n                 };\n                 if !dry_run {\n                     // keep the pack's mark: losing it would cancel the\n                     // prune deletion grace period (keep_marked)\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "repair_index",
+      "return_type": "-> RusticResult<()>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 224
+        },
+        "start": {
+          "column": 1,
+          "line": 32
+        }
+      }
+    },
+    "genre": "StructField",
+    "name": "crates/core/src/commands/repair/index.rs:187:21: delete field blobs from struct IndexPack expression in repair_index",
+    "package": "rustic_core",
+    "replacement": "",
+    "span": {
+      "end": {
+        "column": 48,
+        "line": 187
+      },
+      "start": {
+        "column": 21,
+        "line": 187
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ delete field id from struct IndexPack expression in repair_index\n@@ -180,17 +180,17 @@\n                         err.display_log()\n                     );\n                     dropped_headers.push(id);\n                 }\n             }\n             Ok(header) => {\n                 let pack = IndexPack {\n                     blobs: header.into_blobs(),\n-                    id,\n+                     /* ~ changed by cargo-mutants ~ */\n                     mark: marks.get(&id).copied().unwrap_or_default(),\n                     time: times.get(&id).copied(),\n                     ..Default::default()\n                 };\n                 if !dry_run {\n                     // keep the pack's mark: losing it would cancel the\n                     // prune deletion grace period (keep_marked)\n                     indexer.write().unwrap().add(pack)?;\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "repair_index",
+      "return_type": "-> RusticResult<()>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 224
+        },
+        "start": {
+          "column": 1,
+          "line": 32
+        }
+      }
+    },
+    "genre": "StructField",
+    "name": "crates/core/src/commands/repair/index.rs:188:21: delete field id from struct IndexPack expression in repair_index",
+    "package": "rustic_core",
+    "replacement": "",
+    "span": {
+      "end": {
+        "column": 24,
+        "line": 188
+      },
+      "start": {
+        "column": 21,
+        "line": 188
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ delete field mark from struct IndexPack expression in repair_index\n@@ -181,17 +181,17 @@\n                     );\n                     dropped_headers.push(id);\n                 }\n             }\n             Ok(header) => {\n                 let pack = IndexPack {\n                     blobs: header.into_blobs(),\n                     id,\n-                    mark: marks.get(&id).copied().unwrap_or_default(),\n+                     /* ~ changed by cargo-mutants ~ */\n                     time: times.get(&id).copied(),\n                     ..Default::default()\n                 };\n                 if !dry_run {\n                     // keep the pack's mark: losing it would cancel the\n                     // prune deletion grace period (keep_marked)\n                     indexer.write().unwrap().add(pack)?;\n                 }\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "repair_index",
+      "return_type": "-> RusticResult<()>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 224
+        },
+        "start": {
+          "column": 1,
+          "line": 32
+        }
+      }
+    },
+    "genre": "StructField",
+    "name": "crates/core/src/commands/repair/index.rs:189:21: delete field mark from struct IndexPack expression in repair_index",
+    "package": "rustic_core",
+    "replacement": "",
+    "span": {
+      "end": {
+        "column": 71,
+        "line": 189
+      },
+      "start": {
+        "column": 21,
+        "line": 189
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ delete field time from struct IndexPack expression in repair_index\n@@ -182,17 +182,17 @@\n                     dropped_headers.push(id);\n                 }\n             }\n             Ok(header) => {\n                 let pack = IndexPack {\n                     blobs: header.into_blobs(),\n                     id,\n                     mark: marks.get(&id).copied().unwrap_or_default(),\n-                    time: times.get(&id).copied(),\n+                     /* ~ changed by cargo-mutants ~ */\n                     ..Default::default()\n                 };\n                 if !dry_run {\n                     // keep the pack's mark: losing it would cancel the\n                     // prune deletion grace period (keep_marked)\n                     indexer.write().unwrap().add(pack)?;\n                 }\n             }\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "repair_index",
+      "return_type": "-> RusticResult<()>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 224
+        },
+        "start": {
+          "column": 1,
+          "line": 32
+        }
+      }
+    },
+    "genre": "StructField",
+    "name": "crates/core/src/commands/repair/index.rs:190:21: delete field time from struct IndexPack expression in repair_index",
+    "package": "rustic_core",
+    "replacement": "",
+    "span": {
+      "end": {
+        "column": 51,
+        "line": 190
+      },
+      "start": {
+        "column": 21,
+        "line": 190
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ delete ! in repair_index\n@@ -185,17 +185,17 @@\n             Ok(header) => {\n                 let pack = IndexPack {\n                     blobs: header.into_blobs(),\n                     id,\n                     mark: marks.get(&id).copied().unwrap_or_default(),\n                     time: times.get(&id).copied(),\n                     ..Default::default()\n                 };\n-                if !dry_run {\n+                if  /* ~ changed by cargo-mutants ~ */dry_run {\n                     // keep the pack's mark: losing it would cancel the\n                     // prune deletion grace period (keep_marked)\n                     indexer.write().unwrap().add(pack)?;\n                 }\n             }\n         }\n         p.inc(1);\n     }\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "repair_index",
+      "return_type": "-> RusticResult<()>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 224
+        },
+        "start": {
+          "column": 1,
+          "line": 32
+        }
+      }
+    },
+    "genre": "UnaryOperator",
+    "name": "crates/core/src/commands/repair/index.rs:193:20: delete ! in repair_index",
+    "package": "rustic_core",
+    "replacement": "",
+    "span": {
+      "end": {
+        "column": 21,
+        "line": 193
+      },
+      "start": {
+        "column": 20,
+        "line": 193
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace && with || in repair_index\n@@ -197,17 +197,17 @@\n                 }\n             }\n         }\n         p.inc(1);\n     }\n     indexer.write().unwrap().finalize()?;\n     p.finish();\n \n-    if !dry_run && !dropped_headers.is_empty() {\n+    if !dry_run || /* ~ changed by cargo-mutants ~ */ !dropped_headers.is_empty() {\n         let mut ids: Vec<String> = dropped_headers.iter().map(ToString::to_string).collect();\n         let total = ids.len();\n         ids.truncate(10);\n         warn!(\n             \"repair index dropped {total} pack(s) with unreadable headers from the index; \\\n              snapshots or trees referencing them are now unreachable (check/restore will fail \\\n              with 'blob ... is missing in index'). If the pack payloads are intact, copying to \\\n              a fresh repository ('rustic copy') recovers the data. Dropped: {}{}\",\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "repair_index",
+      "return_type": "-> RusticResult<()>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 224
+        },
+        "start": {
+          "column": 1,
+          "line": 32
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "crates/core/src/commands/repair/index.rs:205:17: replace && with || in repair_index",
+    "package": "rustic_core",
+    "replacement": "||",
+    "span": {
+      "end": {
+        "column": 19,
+        "line": 205
+      },
+      "start": {
+        "column": 17,
+        "line": 205
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ delete ! in repair_index\n@@ -197,17 +197,17 @@\n                 }\n             }\n         }\n         p.inc(1);\n     }\n     indexer.write().unwrap().finalize()?;\n     p.finish();\n \n-    if !dry_run && !dropped_headers.is_empty() {\n+    if  /* ~ changed by cargo-mutants ~ */dry_run && !dropped_headers.is_empty() {\n         let mut ids: Vec<String> = dropped_headers.iter().map(ToString::to_string).collect();\n         let total = ids.len();\n         ids.truncate(10);\n         warn!(\n             \"repair index dropped {total} pack(s) with unreadable headers from the index; \\\n              snapshots or trees referencing them are now unreachable (check/restore will fail \\\n              with 'blob ... is missing in index'). If the pack payloads are intact, copying to \\\n              a fresh repository ('rustic copy') recovers the data. Dropped: {}{}\",\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "repair_index",
+      "return_type": "-> RusticResult<()>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 224
+        },
+        "start": {
+          "column": 1,
+          "line": 32
+        }
+      }
+    },
+    "genre": "UnaryOperator",
+    "name": "crates/core/src/commands/repair/index.rs:205:8: delete ! in repair_index",
+    "package": "rustic_core",
+    "replacement": "",
+    "span": {
+      "end": {
+        "column": 9,
+        "line": 205
+      },
+      "start": {
+        "column": 8,
+        "line": 205
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ delete ! in repair_index\n@@ -197,17 +197,17 @@\n                 }\n             }\n         }\n         p.inc(1);\n     }\n     indexer.write().unwrap().finalize()?;\n     p.finish();\n \n-    if !dry_run && !dropped_headers.is_empty() {\n+    if !dry_run &&  /* ~ changed by cargo-mutants ~ */dropped_headers.is_empty() {\n         let mut ids: Vec<String> = dropped_headers.iter().map(ToString::to_string).collect();\n         let total = ids.len();\n         ids.truncate(10);\n         warn!(\n             \"repair index dropped {total} pack(s) with unreadable headers from the index; \\\n              snapshots or trees referencing them are now unreachable (check/restore will fail \\\n              with 'blob ... is missing in index'). If the pack payloads are intact, copying to \\\n              a fresh repository ('rustic copy') recovers the data. Dropped: {}{}\",\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "repair_index",
+      "return_type": "-> RusticResult<()>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 224
+        },
+        "start": {
+          "column": 1,
+          "line": 32
+        }
+      }
+    },
+    "genre": "UnaryOperator",
+    "name": "crates/core/src/commands/repair/index.rs:205:20: delete ! in repair_index",
+    "package": "rustic_core",
+    "replacement": "",
+    "span": {
+      "end": {
+        "column": 21,
+        "line": 205
+      },
+      "start": {
+        "column": 20,
+        "line": 205
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace PackChecker::check_pack -> (IndexFile, bool) with (Default::default(), true)\n@@ -247,75 +247,17 @@\n             packs,\n             packs_to_read: Vec::new(),\n             seen: HashMap::new(),\n             promoted: HashSet::new(),\n         })\n     }\n \n     fn check_pack(&mut self, indexfile: IndexFile, read_all: bool) -> (IndexFile, bool) {\n-        let mut new_index = IndexFile::default();\n-        let mut changed = false;\n-        for p in indexfile.all_packs() {\n-            let index_size = p.pack_size();\n-            let id = p.id;\n-            match self.packs.remove(&id) {\n-                None => match self.seen.get(&id) {\n-                    // not in the backend, or a duplicate live/marked entry of\n-                    // a pack already kept from another index file: drop.\n-                    // Exception: a live entry after a marked one is kept and\n-                    // promotes the id (the live entry wins, #697) - dropping\n-                    // it would remove every blob of the pack from the index.\n-                    Some(IndexMarkType::None) | None => {\n-                        debug!(\"removing non-existing pack {id} from index\");\n-                        changed = true;\n-                    }\n-                    Some(_) if p.mark == IndexMarkType::None => {\n-                        debug!(\"promoting live entry of pack {id} over marked one\");\n-                        _ = self.promoted.insert(id);\n-                        new_index.add(p);\n-                        changed = true;\n-                    }\n-                    Some(_) => {\n-                        debug!(\"removing duplicate marked pack {id} from index\");\n-                        changed = true;\n-                    }\n-                },\n-                Some(size) => {\n-                    _ = self.seen.insert(id, p.mark);\n-                    if index_size != size {\n-                        info!(\n-                            \"pack {id}: size computed by index: {index_size}, actual size: {size}, will re-read header\"\n-                        );\n-                    }\n-\n-                    if index_size != size || read_all {\n-                        // pack exists, but sizes do not match or we want to read all pack files\n-                        self.packs_to_read.push((\n-                            id,\n-                            Some(PackHeaderRef::from_index_pack(&p).size()),\n-                            size,\n-                            // Keep the original entry for the \"header unreadable but sizes\n-                            // match\" case (dormant header damage): dropping it would turn a\n-                            // fully recoverable repo into loss under --read-all. None when\n-                            // sizes mismatch (torn pack — the entry must go).\n-                            if index_size == size {\n-                                Some(p.clone())\n-                            } else {\n-                                None\n-                            },\n-                        ));\n-                        changed = true;\n-                    } else {\n-                        new_index.add(p);\n-                    }\n-                }\n-            }\n-        }\n-        (new_index, changed)\n+        (Default::default(), true) /* ~ changed by cargo-mutants ~ */\n     }\n \n     fn into_pack_to_read(mut self) -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> {\n         // add packs which are listed but not contained in the index\n         self.packs_to_read.extend(\n             self.packs\n                 .into_iter()\n                 .map(|(id, size)| (id, None, size, None)),\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::check_pack",
+      "return_type": "-> (IndexFile, bool)",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 314
+        },
+        "start": {
+          "column": 5,
+          "line": 254
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/commands/repair/index.rs:255:9: replace PackChecker::check_pack -> (IndexFile, bool) with (Default::default(), true)",
+    "package": "rustic_core",
+    "replacement": "(Default::default(), true)",
+    "span": {
+      "end": {
+        "column": 29,
+        "line": 313
+      },
+      "start": {
+        "column": 9,
+        "line": 255
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace PackChecker::check_pack -> (IndexFile, bool) with (Default::default(), false)\n@@ -247,75 +247,17 @@\n             packs,\n             packs_to_read: Vec::new(),\n             seen: HashMap::new(),\n             promoted: HashSet::new(),\n         })\n     }\n \n     fn check_pack(&mut self, indexfile: IndexFile, read_all: bool) -> (IndexFile, bool) {\n-        let mut new_index = IndexFile::default();\n-        let mut changed = false;\n-        for p in indexfile.all_packs() {\n-            let index_size = p.pack_size();\n-            let id = p.id;\n-            match self.packs.remove(&id) {\n-                None => match self.seen.get(&id) {\n-                    // not in the backend, or a duplicate live/marked entry of\n-                    // a pack already kept from another index file: drop.\n-                    // Exception: a live entry after a marked one is kept and\n-                    // promotes the id (the live entry wins, #697) - dropping\n-                    // it would remove every blob of the pack from the index.\n-                    Some(IndexMarkType::None) | None => {\n-                        debug!(\"removing non-existing pack {id} from index\");\n-                        changed = true;\n-                    }\n-                    Some(_) if p.mark == IndexMarkType::None => {\n-                        debug!(\"promoting live entry of pack {id} over marked one\");\n-                        _ = self.promoted.insert(id);\n-                        new_index.add(p);\n-                        changed = true;\n-                    }\n-                    Some(_) => {\n-                        debug!(\"removing duplicate marked pack {id} from index\");\n-                        changed = true;\n-                    }\n-                },\n-                Some(size) => {\n-                    _ = self.seen.insert(id, p.mark);\n-                    if index_size != size {\n-                        info!(\n-                            \"pack {id}: size computed by index: {index_size}, actual size: {size}, will re-read header\"\n-                        );\n-                    }\n-\n-                    if index_size != size || read_all {\n-                        // pack exists, but sizes do not match or we want to read all pack files\n-                        self.packs_to_read.push((\n-                            id,\n-                            Some(PackHeaderRef::from_index_pack(&p).size()),\n-                            size,\n-                            // Keep the original entry for the \"header unreadable but sizes\n-                            // match\" case (dormant header damage): dropping it would turn a\n-                            // fully recoverable repo into loss under --read-all. None when\n-                            // sizes mismatch (torn pack — the entry must go).\n-                            if index_size == size {\n-                                Some(p.clone())\n-                            } else {\n-                                None\n-                            },\n-                        ));\n-                        changed = true;\n-                    } else {\n-                        new_index.add(p);\n-                    }\n-                }\n-            }\n-        }\n-        (new_index, changed)\n+        (Default::default(), false) /* ~ changed by cargo-mutants ~ */\n     }\n \n     fn into_pack_to_read(mut self) -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> {\n         // add packs which are listed but not contained in the index\n         self.packs_to_read.extend(\n             self.packs\n                 .into_iter()\n                 .map(|(id, size)| (id, None, size, None)),\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::check_pack",
+      "return_type": "-> (IndexFile, bool)",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 314
+        },
+        "start": {
+          "column": 5,
+          "line": 254
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/commands/repair/index.rs:255:9: replace PackChecker::check_pack -> (IndexFile, bool) with (Default::default(), false)",
+    "package": "rustic_core",
+    "replacement": "(Default::default(), false)",
+    "span": {
+      "end": {
+        "column": 29,
+        "line": 313
+      },
+      "start": {
+        "column": 9,
+        "line": 255
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace match guard p.mark == IndexMarkType::None with true in PackChecker::check_pack\n@@ -263,17 +263,17 @@\n                     // a pack already kept from another index file: drop.\n                     // Exception: a live entry after a marked one is kept and\n                     // promotes the id (the live entry wins, #697) - dropping\n                     // it would remove every blob of the pack from the index.\n                     Some(IndexMarkType::None) | None => {\n                         debug!(\"removing non-existing pack {id} from index\");\n                         changed = true;\n                     }\n-                    Some(_) if p.mark == IndexMarkType::None => {\n+                    Some(_) if true /* ~ changed by cargo-mutants ~ */ => {\n                         debug!(\"promoting live entry of pack {id} over marked one\");\n                         _ = self.promoted.insert(id);\n                         new_index.add(p);\n                         changed = true;\n                     }\n                     Some(_) => {\n                         debug!(\"removing duplicate marked pack {id} from index\");\n                         changed = true;\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::check_pack",
+      "return_type": "-> (IndexFile, bool)",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 314
+        },
+        "start": {
+          "column": 5,
+          "line": 254
+        }
+      }
+    },
+    "genre": "MatchArmGuard",
+    "name": "crates/core/src/commands/repair/index.rs:271:32: replace match guard p.mark == IndexMarkType::None with true in PackChecker::check_pack",
+    "package": "rustic_core",
+    "replacement": "true",
+    "span": {
+      "end": {
+        "column": 61,
+        "line": 271
+      },
+      "start": {
+        "column": 32,
+        "line": 271
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace match guard p.mark == IndexMarkType::None with false in PackChecker::check_pack\n@@ -263,17 +263,17 @@\n                     // a pack already kept from another index file: drop.\n                     // Exception: a live entry after a marked one is kept and\n                     // promotes the id (the live entry wins, #697) - dropping\n                     // it would remove every blob of the pack from the index.\n                     Some(IndexMarkType::None) | None => {\n                         debug!(\"removing non-existing pack {id} from index\");\n                         changed = true;\n                     }\n-                    Some(_) if p.mark == IndexMarkType::None => {\n+                    Some(_) if false /* ~ changed by cargo-mutants ~ */ => {\n                         debug!(\"promoting live entry of pack {id} over marked one\");\n                         _ = self.promoted.insert(id);\n                         new_index.add(p);\n                         changed = true;\n                     }\n                     Some(_) => {\n                         debug!(\"removing duplicate marked pack {id} from index\");\n                         changed = true;\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::check_pack",
+      "return_type": "-> (IndexFile, bool)",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 314
+        },
+        "start": {
+          "column": 5,
+          "line": 254
+        }
+      }
+    },
+    "genre": "MatchArmGuard",
+    "name": "crates/core/src/commands/repair/index.rs:271:32: replace match guard p.mark == IndexMarkType::None with false in PackChecker::check_pack",
+    "package": "rustic_core",
+    "replacement": "false",
+    "span": {
+      "end": {
+        "column": 61,
+        "line": 271
+      },
+      "start": {
+        "column": 32,
+        "line": 271
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace == with != in PackChecker::check_pack\n@@ -263,17 +263,17 @@\n                     // a pack already kept from another index file: drop.\n                     // Exception: a live entry after a marked one is kept and\n                     // promotes the id (the live entry wins, #697) - dropping\n                     // it would remove every blob of the pack from the index.\n                     Some(IndexMarkType::None) | None => {\n                         debug!(\"removing non-existing pack {id} from index\");\n                         changed = true;\n                     }\n-                    Some(_) if p.mark == IndexMarkType::None => {\n+                    Some(_) if p.mark != /* ~ changed by cargo-mutants ~ */ IndexMarkType::None => {\n                         debug!(\"promoting live entry of pack {id} over marked one\");\n                         _ = self.promoted.insert(id);\n                         new_index.add(p);\n                         changed = true;\n                     }\n                     Some(_) => {\n                         debug!(\"removing duplicate marked pack {id} from index\");\n                         changed = true;\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::check_pack",
+      "return_type": "-> (IndexFile, bool)",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 314
+        },
+        "start": {
+          "column": 5,
+          "line": 254
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "crates/core/src/commands/repair/index.rs:271:39: replace == with != in PackChecker::check_pack",
+    "package": "rustic_core",
+    "replacement": "!=",
+    "span": {
+      "end": {
+        "column": 41,
+        "line": 271
+      },
+      "start": {
+        "column": 39,
+        "line": 271
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace != with == in PackChecker::check_pack\n@@ -276,17 +276,17 @@\n                     }\n                     Some(_) => {\n                         debug!(\"removing duplicate marked pack {id} from index\");\n                         changed = true;\n                     }\n                 },\n                 Some(size) => {\n                     _ = self.seen.insert(id, p.mark);\n-                    if index_size != size {\n+                    if index_size == /* ~ changed by cargo-mutants ~ */ size {\n                         info!(\n                             \"pack {id}: size computed by index: {index_size}, actual size: {size}, will re-read header\"\n                         );\n                     }\n \n                     if index_size != size || read_all {\n                         // pack exists, but sizes do not match or we want to read all pack files\n                         self.packs_to_read.push((\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::check_pack",
+      "return_type": "-> (IndexFile, bool)",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 314
+        },
+        "start": {
+          "column": 5,
+          "line": 254
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "crates/core/src/commands/repair/index.rs:284:35: replace != with == in PackChecker::check_pack",
+    "package": "rustic_core",
+    "replacement": "==",
+    "span": {
+      "end": {
+        "column": 37,
+        "line": 284
+      },
+      "start": {
+        "column": 35,
+        "line": 284
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace || with && in PackChecker::check_pack\n@@ -282,17 +282,17 @@\n                 Some(size) => {\n                     _ = self.seen.insert(id, p.mark);\n                     if index_size != size {\n                         info!(\n                             \"pack {id}: size computed by index: {index_size}, actual size: {size}, will re-read header\"\n                         );\n                     }\n \n-                    if index_size != size || read_all {\n+                    if index_size != size && /* ~ changed by cargo-mutants ~ */ read_all {\n                         // pack exists, but sizes do not match or we want to read all pack files\n                         self.packs_to_read.push((\n                             id,\n                             Some(PackHeaderRef::from_index_pack(&p).size()),\n                             size,\n                             // Keep the original entry for the \"header unreadable but sizes\n                             // match\" case (dormant header damage): dropping it would turn a\n                             // fully recoverable repo into loss under --read-all. None when\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::check_pack",
+      "return_type": "-> (IndexFile, bool)",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 314
+        },
+        "start": {
+          "column": 5,
+          "line": 254
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "crates/core/src/commands/repair/index.rs:290:43: replace || with && in PackChecker::check_pack",
+    "package": "rustic_core",
+    "replacement": "&&",
+    "span": {
+      "end": {
+        "column": 45,
+        "line": 290
+      },
+      "start": {
+        "column": 43,
+        "line": 290
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace != with == in PackChecker::check_pack\n@@ -282,17 +282,17 @@\n                 Some(size) => {\n                     _ = self.seen.insert(id, p.mark);\n                     if index_size != size {\n                         info!(\n                             \"pack {id}: size computed by index: {index_size}, actual size: {size}, will re-read header\"\n                         );\n                     }\n \n-                    if index_size != size || read_all {\n+                    if index_size == /* ~ changed by cargo-mutants ~ */ size || read_all {\n                         // pack exists, but sizes do not match or we want to read all pack files\n                         self.packs_to_read.push((\n                             id,\n                             Some(PackHeaderRef::from_index_pack(&p).size()),\n                             size,\n                             // Keep the original entry for the \"header unreadable but sizes\n                             // match\" case (dormant header damage): dropping it would turn a\n                             // fully recoverable repo into loss under --read-all. None when\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::check_pack",
+      "return_type": "-> (IndexFile, bool)",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 314
+        },
+        "start": {
+          "column": 5,
+          "line": 254
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "crates/core/src/commands/repair/index.rs:290:35: replace != with == in PackChecker::check_pack",
+    "package": "rustic_core",
+    "replacement": "==",
+    "span": {
+      "end": {
+        "column": 37,
+        "line": 290
+      },
+      "start": {
+        "column": 35,
+        "line": 290
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace == with != in PackChecker::check_pack\n@@ -292,17 +292,17 @@\n                         self.packs_to_read.push((\n                             id,\n                             Some(PackHeaderRef::from_index_pack(&p).size()),\n                             size,\n                             // Keep the original entry for the \"header unreadable but sizes\n                             // match\" case (dormant header damage): dropping it would turn a\n                             // fully recoverable repo into loss under --read-all. None when\n                             // sizes mismatch (torn pack — the entry must go).\n-                            if index_size == size {\n+                            if index_size != /* ~ changed by cargo-mutants ~ */ size {\n                                 Some(p.clone())\n                             } else {\n                                 None\n                             },\n                         ));\n                         changed = true;\n                     } else {\n                         new_index.add(p);\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::check_pack",
+      "return_type": "-> (IndexFile, bool)",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 314
+        },
+        "start": {
+          "column": 5,
+          "line": 254
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "crates/core/src/commands/repair/index.rs:300:43: replace == with != in PackChecker::check_pack",
+    "package": "rustic_core",
+    "replacement": "!=",
+    "span": {
+      "end": {
+        "column": 45,
+        "line": 300
+      },
+      "start": {
+        "column": 43,
+        "line": 300
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![]\n@@ -310,22 +310,17 @@\n                 }\n             }\n         }\n         (new_index, changed)\n     }\n \n     fn into_pack_to_read(mut self) -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> {\n         // add packs which are listed but not contained in the index\n-        self.packs_to_read.extend(\n-            self.packs\n-                .into_iter()\n-                .map(|(id, size)| (id, None, size, None)),\n-        );\n-        self.packs_to_read\n+        vec![] /* ~ changed by cargo-mutants ~ */\n     }\n \n     /// Drop marked entries of packs whose live entry won the dedup: the\n     /// interrupted-prune state lists the same pack live in one index file and\n     /// marked in another; the live entry is authoritative (#697).\n     fn resolve_promotions(&self, buffers: &mut [(IndexFile, bool)]) {\n         if self.promoted.is_empty() {\n             return;\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::into_pack_to_read",
+      "return_type": "-> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)>",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 324
+        },
+        "start": {
+          "column": 5,
+          "line": 316
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/commands/repair/index.rs:318:9: replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![]",
+    "package": "rustic_core",
+    "replacement": "vec![]",
+    "span": {
+      "end": {
+        "column": 27,
+        "line": 323
+      },
+      "start": {
+        "column": 9,
+        "line": 318
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![(Default::default(), None, 0, None)]\n@@ -310,22 +310,17 @@\n                 }\n             }\n         }\n         (new_index, changed)\n     }\n \n     fn into_pack_to_read(mut self) -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> {\n         // add packs which are listed but not contained in the index\n-        self.packs_to_read.extend(\n-            self.packs\n-                .into_iter()\n-                .map(|(id, size)| (id, None, size, None)),\n-        );\n-        self.packs_to_read\n+        vec![(Default::default(), None, 0, None)] /* ~ changed by cargo-mutants ~ */\n     }\n \n     /// Drop marked entries of packs whose live entry won the dedup: the\n     /// interrupted-prune state lists the same pack live in one index file and\n     /// marked in another; the live entry is authoritative (#697).\n     fn resolve_promotions(&self, buffers: &mut [(IndexFile, bool)]) {\n         if self.promoted.is_empty() {\n             return;\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::into_pack_to_read",
+      "return_type": "-> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)>",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 324
+        },
+        "start": {
+          "column": 5,
+          "line": 316
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/commands/repair/index.rs:318:9: replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![(Default::default(), None, 0, None)]",
+    "package": "rustic_core",
+    "replacement": "vec![(Default::default(), None, 0, None)]",
+    "span": {
+      "end": {
+        "column": 27,
+        "line": 323
+      },
+      "start": {
+        "column": 9,
+        "line": 318
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![(Default::default(), None, 0, Some(Default::default()))]\n@@ -310,22 +310,17 @@\n                 }\n             }\n         }\n         (new_index, changed)\n     }\n \n     fn into_pack_to_read(mut self) -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> {\n         // add packs which are listed but not contained in the index\n-        self.packs_to_read.extend(\n-            self.packs\n-                .into_iter()\n-                .map(|(id, size)| (id, None, size, None)),\n-        );\n-        self.packs_to_read\n+        vec![(Default::default(), None, 0, Some(Default::default()))] /* ~ changed by cargo-mutants ~ */\n     }\n \n     /// Drop marked entries of packs whose live entry won the dedup: the\n     /// interrupted-prune state lists the same pack live in one index file and\n     /// marked in another; the live entry is authoritative (#697).\n     fn resolve_promotions(&self, buffers: &mut [(IndexFile, bool)]) {\n         if self.promoted.is_empty() {\n             return;\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::into_pack_to_read",
+      "return_type": "-> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)>",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 324
+        },
+        "start": {
+          "column": 5,
+          "line": 316
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/commands/repair/index.rs:318:9: replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![(Default::default(), None, 0, Some(Default::default()))]",
+    "package": "rustic_core",
+    "replacement": "vec![(Default::default(), None, 0, Some(Default::default()))]",
+    "span": {
+      "end": {
+        "column": 27,
+        "line": 323
+      },
+      "start": {
+        "column": 9,
+        "line": 318
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![(Default::default(), None, 1, None)]\n@@ -310,22 +310,17 @@\n                 }\n             }\n         }\n         (new_index, changed)\n     }\n \n     fn into_pack_to_read(mut self) -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> {\n         // add packs which are listed but not contained in the index\n-        self.packs_to_read.extend(\n-            self.packs\n-                .into_iter()\n-                .map(|(id, size)| (id, None, size, None)),\n-        );\n-        self.packs_to_read\n+        vec![(Default::default(), None, 1, None)] /* ~ changed by cargo-mutants ~ */\n     }\n \n     /// Drop marked entries of packs whose live entry won the dedup: the\n     /// interrupted-prune state lists the same pack live in one index file and\n     /// marked in another; the live entry is authoritative (#697).\n     fn resolve_promotions(&self, buffers: &mut [(IndexFile, bool)]) {\n         if self.promoted.is_empty() {\n             return;\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::into_pack_to_read",
+      "return_type": "-> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)>",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 324
+        },
+        "start": {
+          "column": 5,
+          "line": 316
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/commands/repair/index.rs:318:9: replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![(Default::default(), None, 1, None)]",
+    "package": "rustic_core",
+    "replacement": "vec![(Default::default(), None, 1, None)]",
+    "span": {
+      "end": {
+        "column": 27,
+        "line": 323
+      },
+      "start": {
+        "column": 9,
+        "line": 318
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![(Default::default(), None, 1, Some(Default::default()))]\n@@ -310,22 +310,17 @@\n                 }\n             }\n         }\n         (new_index, changed)\n     }\n \n     fn into_pack_to_read(mut self) -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> {\n         // add packs which are listed but not contained in the index\n-        self.packs_to_read.extend(\n-            self.packs\n-                .into_iter()\n-                .map(|(id, size)| (id, None, size, None)),\n-        );\n-        self.packs_to_read\n+        vec![(Default::default(), None, 1, Some(Default::default()))] /* ~ changed by cargo-mutants ~ */\n     }\n \n     /// Drop marked entries of packs whose live entry won the dedup: the\n     /// interrupted-prune state lists the same pack live in one index file and\n     /// marked in another; the live entry is authoritative (#697).\n     fn resolve_promotions(&self, buffers: &mut [(IndexFile, bool)]) {\n         if self.promoted.is_empty() {\n             return;\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::into_pack_to_read",
+      "return_type": "-> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)>",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 324
+        },
+        "start": {
+          "column": 5,
+          "line": 316
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/commands/repair/index.rs:318:9: replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![(Default::default(), None, 1, Some(Default::default()))]",
+    "package": "rustic_core",
+    "replacement": "vec![(Default::default(), None, 1, Some(Default::default()))]",
+    "span": {
+      "end": {
+        "column": 27,
+        "line": 323
+      },
+      "start": {
+        "column": 9,
+        "line": 318
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![(Default::default(), Some(0), 0, None)]\n@@ -310,22 +310,17 @@\n                 }\n             }\n         }\n         (new_index, changed)\n     }\n \n     fn into_pack_to_read(mut self) -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> {\n         // add packs which are listed but not contained in the index\n-        self.packs_to_read.extend(\n-            self.packs\n-                .into_iter()\n-                .map(|(id, size)| (id, None, size, None)),\n-        );\n-        self.packs_to_read\n+        vec![(Default::default(), Some(0), 0, None)] /* ~ changed by cargo-mutants ~ */\n     }\n \n     /// Drop marked entries of packs whose live entry won the dedup: the\n     /// interrupted-prune state lists the same pack live in one index file and\n     /// marked in another; the live entry is authoritative (#697).\n     fn resolve_promotions(&self, buffers: &mut [(IndexFile, bool)]) {\n         if self.promoted.is_empty() {\n             return;\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::into_pack_to_read",
+      "return_type": "-> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)>",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 324
+        },
+        "start": {
+          "column": 5,
+          "line": 316
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/commands/repair/index.rs:318:9: replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![(Default::default(), Some(0), 0, None)]",
+    "package": "rustic_core",
+    "replacement": "vec![(Default::default(), Some(0), 0, None)]",
+    "span": {
+      "end": {
+        "column": 27,
+        "line": 323
+      },
+      "start": {
+        "column": 9,
+        "line": 318
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![(Default::default(), Some(0), 0, Some(Default::default()))]\n@@ -310,22 +310,17 @@\n                 }\n             }\n         }\n         (new_index, changed)\n     }\n \n     fn into_pack_to_read(mut self) -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> {\n         // add packs which are listed but not contained in the index\n-        self.packs_to_read.extend(\n-            self.packs\n-                .into_iter()\n-                .map(|(id, size)| (id, None, size, None)),\n-        );\n-        self.packs_to_read\n+        vec![(Default::default(), Some(0), 0, Some(Default::default()))] /* ~ changed by cargo-mutants ~ */\n     }\n \n     /// Drop marked entries of packs whose live entry won the dedup: the\n     /// interrupted-prune state lists the same pack live in one index file and\n     /// marked in another; the live entry is authoritative (#697).\n     fn resolve_promotions(&self, buffers: &mut [(IndexFile, bool)]) {\n         if self.promoted.is_empty() {\n             return;\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::into_pack_to_read",
+      "return_type": "-> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)>",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 324
+        },
+        "start": {
+          "column": 5,
+          "line": 316
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/commands/repair/index.rs:318:9: replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![(Default::default(), Some(0), 0, Some(Default::default()))]",
+    "package": "rustic_core",
+    "replacement": "vec![(Default::default(), Some(0), 0, Some(Default::default()))]",
+    "span": {
+      "end": {
+        "column": 27,
+        "line": 323
+      },
+      "start": {
+        "column": 9,
+        "line": 318
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![(Default::default(), Some(0), 1, None)]\n@@ -310,22 +310,17 @@\n                 }\n             }\n         }\n         (new_index, changed)\n     }\n \n     fn into_pack_to_read(mut self) -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> {\n         // add packs which are listed but not contained in the index\n-        self.packs_to_read.extend(\n-            self.packs\n-                .into_iter()\n-                .map(|(id, size)| (id, None, size, None)),\n-        );\n-        self.packs_to_read\n+        vec![(Default::default(), Some(0), 1, None)] /* ~ changed by cargo-mutants ~ */\n     }\n \n     /// Drop marked entries of packs whose live entry won the dedup: the\n     /// interrupted-prune state lists the same pack live in one index file and\n     /// marked in another; the live entry is authoritative (#697).\n     fn resolve_promotions(&self, buffers: &mut [(IndexFile, bool)]) {\n         if self.promoted.is_empty() {\n             return;\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::into_pack_to_read",
+      "return_type": "-> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)>",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 324
+        },
+        "start": {
+          "column": 5,
+          "line": 316
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/commands/repair/index.rs:318:9: replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![(Default::default(), Some(0), 1, None)]",
+    "package": "rustic_core",
+    "replacement": "vec![(Default::default(), Some(0), 1, None)]",
+    "span": {
+      "end": {
+        "column": 27,
+        "line": 323
+      },
+      "start": {
+        "column": 9,
+        "line": 318
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![(Default::default(), Some(0), 1, Some(Default::default()))]\n@@ -310,22 +310,17 @@\n                 }\n             }\n         }\n         (new_index, changed)\n     }\n \n     fn into_pack_to_read(mut self) -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> {\n         // add packs which are listed but not contained in the index\n-        self.packs_to_read.extend(\n-            self.packs\n-                .into_iter()\n-                .map(|(id, size)| (id, None, size, None)),\n-        );\n-        self.packs_to_read\n+        vec![(Default::default(), Some(0), 1, Some(Default::default()))] /* ~ changed by cargo-mutants ~ */\n     }\n \n     /// Drop marked entries of packs whose live entry won the dedup: the\n     /// interrupted-prune state lists the same pack live in one index file and\n     /// marked in another; the live entry is authoritative (#697).\n     fn resolve_promotions(&self, buffers: &mut [(IndexFile, bool)]) {\n         if self.promoted.is_empty() {\n             return;\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::into_pack_to_read",
+      "return_type": "-> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)>",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 324
+        },
+        "start": {
+          "column": 5,
+          "line": 316
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/commands/repair/index.rs:318:9: replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![(Default::default(), Some(0), 1, Some(Default::default()))]",
+    "package": "rustic_core",
+    "replacement": "vec![(Default::default(), Some(0), 1, Some(Default::default()))]",
+    "span": {
+      "end": {
+        "column": 27,
+        "line": 323
+      },
+      "start": {
+        "column": 9,
+        "line": 318
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![(Default::default(), Some(1), 0, None)]\n@@ -310,22 +310,17 @@\n                 }\n             }\n         }\n         (new_index, changed)\n     }\n \n     fn into_pack_to_read(mut self) -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> {\n         // add packs which are listed but not contained in the index\n-        self.packs_to_read.extend(\n-            self.packs\n-                .into_iter()\n-                .map(|(id, size)| (id, None, size, None)),\n-        );\n-        self.packs_to_read\n+        vec![(Default::default(), Some(1), 0, None)] /* ~ changed by cargo-mutants ~ */\n     }\n \n     /// Drop marked entries of packs whose live entry won the dedup: the\n     /// interrupted-prune state lists the same pack live in one index file and\n     /// marked in another; the live entry is authoritative (#697).\n     fn resolve_promotions(&self, buffers: &mut [(IndexFile, bool)]) {\n         if self.promoted.is_empty() {\n             return;\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::into_pack_to_read",
+      "return_type": "-> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)>",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 324
+        },
+        "start": {
+          "column": 5,
+          "line": 316
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/commands/repair/index.rs:318:9: replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![(Default::default(), Some(1), 0, None)]",
+    "package": "rustic_core",
+    "replacement": "vec![(Default::default(), Some(1), 0, None)]",
+    "span": {
+      "end": {
+        "column": 27,
+        "line": 323
+      },
+      "start": {
+        "column": 9,
+        "line": 318
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![(Default::default(), Some(1), 0, Some(Default::default()))]\n@@ -310,22 +310,17 @@\n                 }\n             }\n         }\n         (new_index, changed)\n     }\n \n     fn into_pack_to_read(mut self) -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> {\n         // add packs which are listed but not contained in the index\n-        self.packs_to_read.extend(\n-            self.packs\n-                .into_iter()\n-                .map(|(id, size)| (id, None, size, None)),\n-        );\n-        self.packs_to_read\n+        vec![(Default::default(), Some(1), 0, Some(Default::default()))] /* ~ changed by cargo-mutants ~ */\n     }\n \n     /// Drop marked entries of packs whose live entry won the dedup: the\n     /// interrupted-prune state lists the same pack live in one index file and\n     /// marked in another; the live entry is authoritative (#697).\n     fn resolve_promotions(&self, buffers: &mut [(IndexFile, bool)]) {\n         if self.promoted.is_empty() {\n             return;\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::into_pack_to_read",
+      "return_type": "-> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)>",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 324
+        },
+        "start": {
+          "column": 5,
+          "line": 316
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/commands/repair/index.rs:318:9: replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![(Default::default(), Some(1), 0, Some(Default::default()))]",
+    "package": "rustic_core",
+    "replacement": "vec![(Default::default(), Some(1), 0, Some(Default::default()))]",
+    "span": {
+      "end": {
+        "column": 27,
+        "line": 323
+      },
+      "start": {
+        "column": 9,
+        "line": 318
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![(Default::default(), Some(1), 1, None)]\n@@ -310,22 +310,17 @@\n                 }\n             }\n         }\n         (new_index, changed)\n     }\n \n     fn into_pack_to_read(mut self) -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> {\n         // add packs which are listed but not contained in the index\n-        self.packs_to_read.extend(\n-            self.packs\n-                .into_iter()\n-                .map(|(id, size)| (id, None, size, None)),\n-        );\n-        self.packs_to_read\n+        vec![(Default::default(), Some(1), 1, None)] /* ~ changed by cargo-mutants ~ */\n     }\n \n     /// Drop marked entries of packs whose live entry won the dedup: the\n     /// interrupted-prune state lists the same pack live in one index file and\n     /// marked in another; the live entry is authoritative (#697).\n     fn resolve_promotions(&self, buffers: &mut [(IndexFile, bool)]) {\n         if self.promoted.is_empty() {\n             return;\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::into_pack_to_read",
+      "return_type": "-> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)>",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 324
+        },
+        "start": {
+          "column": 5,
+          "line": 316
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/commands/repair/index.rs:318:9: replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![(Default::default(), Some(1), 1, None)]",
+    "package": "rustic_core",
+    "replacement": "vec![(Default::default(), Some(1), 1, None)]",
+    "span": {
+      "end": {
+        "column": 27,
+        "line": 323
+      },
+      "start": {
+        "column": 9,
+        "line": 318
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![(Default::default(), Some(1), 1, Some(Default::default()))]\n@@ -310,22 +310,17 @@\n                 }\n             }\n         }\n         (new_index, changed)\n     }\n \n     fn into_pack_to_read(mut self) -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> {\n         // add packs which are listed but not contained in the index\n-        self.packs_to_read.extend(\n-            self.packs\n-                .into_iter()\n-                .map(|(id, size)| (id, None, size, None)),\n-        );\n-        self.packs_to_read\n+        vec![(Default::default(), Some(1), 1, Some(Default::default()))] /* ~ changed by cargo-mutants ~ */\n     }\n \n     /// Drop marked entries of packs whose live entry won the dedup: the\n     /// interrupted-prune state lists the same pack live in one index file and\n     /// marked in another; the live entry is authoritative (#697).\n     fn resolve_promotions(&self, buffers: &mut [(IndexFile, bool)]) {\n         if self.promoted.is_empty() {\n             return;\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::into_pack_to_read",
+      "return_type": "-> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)>",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 324
+        },
+        "start": {
+          "column": 5,
+          "line": 316
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/commands/repair/index.rs:318:9: replace PackChecker::into_pack_to_read -> Vec<(PackId, Option<u32>, u32, Option<IndexPack>)> with vec![(Default::default(), Some(1), 1, Some(Default::default()))]",
+    "package": "rustic_core",
+    "replacement": "vec![(Default::default(), Some(1), 1, Some(Default::default()))]",
+    "span": {
+      "end": {
+        "column": 27,
+        "line": 323
+      },
+      "start": {
+        "column": 9,
+        "line": 318
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace PackChecker::resolve_promotions with ()\n@@ -322,27 +322,17 @@\n         );\n         self.packs_to_read\n     }\n \n     /// Drop marked entries of packs whose live entry won the dedup: the\n     /// interrupted-prune state lists the same pack live in one index file and\n     /// marked in another; the live entry is authoritative (#697).\n     fn resolve_promotions(&self, buffers: &mut [(IndexFile, bool)]) {\n-        if self.promoted.is_empty() {\n-            return;\n-        }\n-        for (new_index, _) in buffers.iter_mut() {\n-            new_index\n-                .packs_to_delete\n-                .retain(|p| !self.promoted.contains(&p.id));\n-            new_index\n-                .packs_to_recover\n-                .retain(|p| !self.promoted.contains(&p.id));\n-        }\n+        () /* ~ changed by cargo-mutants ~ */\n     }\n }\n \n pub(crate) fn index_checked_from_collector<S: Open>(\n     repo: &Repository<S>,\n     mut collector: IndexCollector,\n ) -> RusticResult<GlobalIndex> {\n     let mut checker = PackChecker::new(repo)?;\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::resolve_promotions",
+      "return_type": "",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 341
+        },
+        "start": {
+          "column": 5,
+          "line": 326
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/commands/repair/index.rs:330:9: replace PackChecker::resolve_promotions with ()",
+    "package": "rustic_core",
+    "replacement": "()",
+    "span": {
+      "end": {
+        "column": 10,
+        "line": 340
+      },
+      "start": {
+        "column": 9,
+        "line": 330
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ delete ! in PackChecker::resolve_promotions\n@@ -328,17 +328,17 @@\n     /// marked in another; the live entry is authoritative (#697).\n     fn resolve_promotions(&self, buffers: &mut [(IndexFile, bool)]) {\n         if self.promoted.is_empty() {\n             return;\n         }\n         for (new_index, _) in buffers.iter_mut() {\n             new_index\n                 .packs_to_delete\n-                .retain(|p| !self.promoted.contains(&p.id));\n+                .retain(|p|  /* ~ changed by cargo-mutants ~ */self.promoted.contains(&p.id));\n             new_index\n                 .packs_to_recover\n                 .retain(|p| !self.promoted.contains(&p.id));\n         }\n     }\n }\n \n pub(crate) fn index_checked_from_collector<S: Open>(\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::resolve_promotions",
+      "return_type": "",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 341
+        },
+        "start": {
+          "column": 5,
+          "line": 326
+        }
+      }
+    },
+    "genre": "UnaryOperator",
+    "name": "crates/core/src/commands/repair/index.rs:336:29: delete ! in PackChecker::resolve_promotions",
+    "package": "rustic_core",
+    "replacement": "",
+    "span": {
+      "end": {
+        "column": 30,
+        "line": 336
+      },
+      "start": {
+        "column": 29,
+        "line": 336
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ delete ! in PackChecker::resolve_promotions\n@@ -331,17 +331,17 @@\n             return;\n         }\n         for (new_index, _) in buffers.iter_mut() {\n             new_index\n                 .packs_to_delete\n                 .retain(|p| !self.promoted.contains(&p.id));\n             new_index\n                 .packs_to_recover\n-                .retain(|p| !self.promoted.contains(&p.id));\n+                .retain(|p|  /* ~ changed by cargo-mutants ~ */self.promoted.contains(&p.id));\n         }\n     }\n }\n \n pub(crate) fn index_checked_from_collector<S: Open>(\n     repo: &Repository<S>,\n     mut collector: IndexCollector,\n ) -> RusticResult<GlobalIndex> {\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "PackChecker::resolve_promotions",
+      "return_type": "",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 341
+        },
+        "start": {
+          "column": 5,
+          "line": 326
+        }
+      }
+    },
+    "genre": "UnaryOperator",
+    "name": "crates/core/src/commands/repair/index.rs:339:29: delete ! in PackChecker::resolve_promotions",
+    "package": "rustic_core",
+    "replacement": "",
+    "span": {
+      "end": {
+        "column": 30,
+        "line": 339
+      },
+      "start": {
+        "column": 29,
+        "line": 339
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace index_checked_from_collector -> RusticResult<GlobalIndex> with RusticResult::new()\n@@ -340,54 +340,17 @@\n         }\n     }\n }\n \n pub(crate) fn index_checked_from_collector<S: Open>(\n     repo: &Repository<S>,\n     mut collector: IndexCollector,\n ) -> RusticResult<GlobalIndex> {\n-    let mut checker = PackChecker::new(repo)?;\n-    let be = repo.dbe();\n-\n-    let p = repo.progress_counter(\"reading index...\");\n-    let mut buffers: Vec<(IndexFile, bool)> = Vec::new();\n-    for index in be.stream_all::<IndexFile>(&p)? {\n-        buffers.push(checker.check_pack(index?.1, false));\n-    }\n-    checker.resolve_promotions(&mut buffers);\n-    for (new_index, _changed) in &buffers {\n-        collector.extend(new_index.packs.iter().cloned());\n-    }\n-    p.finish();\n-\n-    let pack_read_header = checker.into_pack_to_read();\n-    repo.warm_up_wait(pack_read_header.iter().map(|(id, _, _, _)| *id))?;\n-\n-    let p = repo.progress_counter(\"reading pack headers\");\n-\n-    p.set_length(pack_read_header.len());\n-\n-    let index_packs: Vec<_> = pack_read_header\n-        .into_iter()\n-        .map(|(id, size_hint, packsize, _)| {\n-            debug!(\"reading pack {id}...\");\n-            let pack = IndexPack {\n-                id,\n-                blobs: PackHeader::from_file(be, id, size_hint, packsize)?.into_blobs(),\n-                ..Default::default()\n-            };\n-            p.inc(1);\n-            Ok(pack)\n-        })\n-        .collect::<RusticResult<_>>()?;\n-    p.finish();\n-\n-    collector.extend(index_packs);\n-    Ok(GlobalIndex::new_from_index(collector.into_index()))\n+    RusticResult::new() /* ~ changed by cargo-mutants ~ */\n }\n \n #[cfg(test)]\n mod tests {\n     use {\n         super::*,\n         crate::{\n             BytesList, ErrorKind, FileType, Id, RusticError,\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "index_checked_from_collector",
+      "return_type": "-> RusticResult<GlobalIndex>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 386
+        },
+        "start": {
+          "column": 1,
+          "line": 344
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/commands/repair/index.rs:348:5: replace index_checked_from_collector -> RusticResult<GlobalIndex> with RusticResult::new()",
+    "package": "rustic_core",
+    "replacement": "RusticResult::new()",
+    "span": {
+      "end": {
+        "column": 60,
+        "line": 385
+      },
+      "start": {
+        "column": 5,
+        "line": 348
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace index_checked_from_collector -> RusticResult<GlobalIndex> with RusticResult::from_iter([Default::default()])\n@@ -340,54 +340,17 @@\n         }\n     }\n }\n \n pub(crate) fn index_checked_from_collector<S: Open>(\n     repo: &Repository<S>,\n     mut collector: IndexCollector,\n ) -> RusticResult<GlobalIndex> {\n-    let mut checker = PackChecker::new(repo)?;\n-    let be = repo.dbe();\n-\n-    let p = repo.progress_counter(\"reading index...\");\n-    let mut buffers: Vec<(IndexFile, bool)> = Vec::new();\n-    for index in be.stream_all::<IndexFile>(&p)? {\n-        buffers.push(checker.check_pack(index?.1, false));\n-    }\n-    checker.resolve_promotions(&mut buffers);\n-    for (new_index, _changed) in &buffers {\n-        collector.extend(new_index.packs.iter().cloned());\n-    }\n-    p.finish();\n-\n-    let pack_read_header = checker.into_pack_to_read();\n-    repo.warm_up_wait(pack_read_header.iter().map(|(id, _, _, _)| *id))?;\n-\n-    let p = repo.progress_counter(\"reading pack headers\");\n-\n-    p.set_length(pack_read_header.len());\n-\n-    let index_packs: Vec<_> = pack_read_header\n-        .into_iter()\n-        .map(|(id, size_hint, packsize, _)| {\n-            debug!(\"reading pack {id}...\");\n-            let pack = IndexPack {\n-                id,\n-                blobs: PackHeader::from_file(be, id, size_hint, packsize)?.into_blobs(),\n-                ..Default::default()\n-            };\n-            p.inc(1);\n-            Ok(pack)\n-        })\n-        .collect::<RusticResult<_>>()?;\n-    p.finish();\n-\n-    collector.extend(index_packs);\n-    Ok(GlobalIndex::new_from_index(collector.into_index()))\n+    RusticResult::from_iter([Default::default()]) /* ~ changed by cargo-mutants ~ */\n }\n \n #[cfg(test)]\n mod tests {\n     use {\n         super::*,\n         crate::{\n             BytesList, ErrorKind, FileType, Id, RusticError,\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "index_checked_from_collector",
+      "return_type": "-> RusticResult<GlobalIndex>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 386
+        },
+        "start": {
+          "column": 1,
+          "line": 344
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/commands/repair/index.rs:348:5: replace index_checked_from_collector -> RusticResult<GlobalIndex> with RusticResult::from_iter([Default::default()])",
+    "package": "rustic_core",
+    "replacement": "RusticResult::from_iter([Default::default()])",
+    "span": {
+      "end": {
+        "column": 60,
+        "line": 385
+      },
+      "start": {
+        "column": 5,
+        "line": 348
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace index_checked_from_collector -> RusticResult<GlobalIndex> with RusticResult::new(Default::default())\n@@ -340,54 +340,17 @@\n         }\n     }\n }\n \n pub(crate) fn index_checked_from_collector<S: Open>(\n     repo: &Repository<S>,\n     mut collector: IndexCollector,\n ) -> RusticResult<GlobalIndex> {\n-    let mut checker = PackChecker::new(repo)?;\n-    let be = repo.dbe();\n-\n-    let p = repo.progress_counter(\"reading index...\");\n-    let mut buffers: Vec<(IndexFile, bool)> = Vec::new();\n-    for index in be.stream_all::<IndexFile>(&p)? {\n-        buffers.push(checker.check_pack(index?.1, false));\n-    }\n-    checker.resolve_promotions(&mut buffers);\n-    for (new_index, _changed) in &buffers {\n-        collector.extend(new_index.packs.iter().cloned());\n-    }\n-    p.finish();\n-\n-    let pack_read_header = checker.into_pack_to_read();\n-    repo.warm_up_wait(pack_read_header.iter().map(|(id, _, _, _)| *id))?;\n-\n-    let p = repo.progress_counter(\"reading pack headers\");\n-\n-    p.set_length(pack_read_header.len());\n-\n-    let index_packs: Vec<_> = pack_read_header\n-        .into_iter()\n-        .map(|(id, size_hint, packsize, _)| {\n-            debug!(\"reading pack {id}...\");\n-            let pack = IndexPack {\n-                id,\n-                blobs: PackHeader::from_file(be, id, size_hint, packsize)?.into_blobs(),\n-                ..Default::default()\n-            };\n-            p.inc(1);\n-            Ok(pack)\n-        })\n-        .collect::<RusticResult<_>>()?;\n-    p.finish();\n-\n-    collector.extend(index_packs);\n-    Ok(GlobalIndex::new_from_index(collector.into_index()))\n+    RusticResult::new(Default::default()) /* ~ changed by cargo-mutants ~ */\n }\n \n #[cfg(test)]\n mod tests {\n     use {\n         super::*,\n         crate::{\n             BytesList, ErrorKind, FileType, Id, RusticError,\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "index_checked_from_collector",
+      "return_type": "-> RusticResult<GlobalIndex>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 386
+        },
+        "start": {
+          "column": 1,
+          "line": 344
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/commands/repair/index.rs:348:5: replace index_checked_from_collector -> RusticResult<GlobalIndex> with RusticResult::new(Default::default())",
+    "package": "rustic_core",
+    "replacement": "RusticResult::new(Default::default())",
+    "span": {
+      "end": {
+        "column": 60,
+        "line": 385
+      },
+      "start": {
+        "column": 5,
+        "line": 348
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ replace index_checked_from_collector -> RusticResult<GlobalIndex> with RusticResult::from(Default::default())\n@@ -340,54 +340,17 @@\n         }\n     }\n }\n \n pub(crate) fn index_checked_from_collector<S: Open>(\n     repo: &Repository<S>,\n     mut collector: IndexCollector,\n ) -> RusticResult<GlobalIndex> {\n-    let mut checker = PackChecker::new(repo)?;\n-    let be = repo.dbe();\n-\n-    let p = repo.progress_counter(\"reading index...\");\n-    let mut buffers: Vec<(IndexFile, bool)> = Vec::new();\n-    for index in be.stream_all::<IndexFile>(&p)? {\n-        buffers.push(checker.check_pack(index?.1, false));\n-    }\n-    checker.resolve_promotions(&mut buffers);\n-    for (new_index, _changed) in &buffers {\n-        collector.extend(new_index.packs.iter().cloned());\n-    }\n-    p.finish();\n-\n-    let pack_read_header = checker.into_pack_to_read();\n-    repo.warm_up_wait(pack_read_header.iter().map(|(id, _, _, _)| *id))?;\n-\n-    let p = repo.progress_counter(\"reading pack headers\");\n-\n-    p.set_length(pack_read_header.len());\n-\n-    let index_packs: Vec<_> = pack_read_header\n-        .into_iter()\n-        .map(|(id, size_hint, packsize, _)| {\n-            debug!(\"reading pack {id}...\");\n-            let pack = IndexPack {\n-                id,\n-                blobs: PackHeader::from_file(be, id, size_hint, packsize)?.into_blobs(),\n-                ..Default::default()\n-            };\n-            p.inc(1);\n-            Ok(pack)\n-        })\n-        .collect::<RusticResult<_>>()?;\n-    p.finish();\n-\n-    collector.extend(index_packs);\n-    Ok(GlobalIndex::new_from_index(collector.into_index()))\n+    RusticResult::from(Default::default()) /* ~ changed by cargo-mutants ~ */\n }\n \n #[cfg(test)]\n mod tests {\n     use {\n         super::*,\n         crate::{\n             BytesList, ErrorKind, FileType, Id, RusticError,\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "index_checked_from_collector",
+      "return_type": "-> RusticResult<GlobalIndex>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 386
+        },
+        "start": {
+          "column": 1,
+          "line": 344
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/commands/repair/index.rs:348:5: replace index_checked_from_collector -> RusticResult<GlobalIndex> with RusticResult::from(Default::default())",
+    "package": "rustic_core",
+    "replacement": "RusticResult::from(Default::default())",
+    "span": {
+      "end": {
+        "column": 60,
+        "line": 385
+      },
+      "start": {
+        "column": 5,
+        "line": 348
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ delete field id from struct IndexPack expression in index_checked_from_collector\n@@ -366,17 +366,17 @@\n \n     p.set_length(pack_read_header.len());\n \n     let index_packs: Vec<_> = pack_read_header\n         .into_iter()\n         .map(|(id, size_hint, packsize, _)| {\n             debug!(\"reading pack {id}...\");\n             let pack = IndexPack {\n-                id,\n+                 /* ~ changed by cargo-mutants ~ */\n                 blobs: PackHeader::from_file(be, id, size_hint, packsize)?.into_blobs(),\n                 ..Default::default()\n             };\n             p.inc(1);\n             Ok(pack)\n         })\n         .collect::<RusticResult<_>>()?;\n     p.finish();\n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "index_checked_from_collector",
+      "return_type": "-> RusticResult<GlobalIndex>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 386
+        },
+        "start": {
+          "column": 1,
+          "line": 344
+        }
+      }
+    },
+    "genre": "StructField",
+    "name": "crates/core/src/commands/repair/index.rs:374:17: delete field id from struct IndexPack expression in index_checked_from_collector",
+    "package": "rustic_core",
+    "replacement": "",
+    "span": {
+      "end": {
+        "column": 20,
+        "line": 374
+      },
+      "start": {
+        "column": 17,
+        "line": 374
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/commands/repair/index.rs\n+++ delete field blobs from struct IndexPack expression in index_checked_from_collector\n@@ -367,17 +367,17 @@\n     p.set_length(pack_read_header.len());\n \n     let index_packs: Vec<_> = pack_read_header\n         .into_iter()\n         .map(|(id, size_hint, packsize, _)| {\n             debug!(\"reading pack {id}...\");\n             let pack = IndexPack {\n                 id,\n-                blobs: PackHeader::from_file(be, id, size_hint, packsize)?.into_blobs(),\n+                 /* ~ changed by cargo-mutants ~ */\n                 ..Default::default()\n             };\n             p.inc(1);\n             Ok(pack)\n         })\n         .collect::<RusticResult<_>>()?;\n     p.finish();\n \n",
+    "file": "crates/core/src/commands/repair/index.rs",
+    "function": {
+      "function_name": "index_checked_from_collector",
+      "return_type": "-> RusticResult<GlobalIndex>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 386
+        },
+        "start": {
+          "column": 1,
+          "line": 344
+        }
+      }
+    },
+    "genre": "StructField",
+    "name": "crates/core/src/commands/repair/index.rs:375:17: delete field blobs from struct IndexPack expression in index_checked_from_collector",
+    "package": "rustic_core",
+    "replacement": "",
+    "span": {
+      "end": {
+        "column": 89,
+        "line": 375
+      },
+      "start": {
+        "column": 17,
+        "line": 375
+      }
+    }
+  }
+]

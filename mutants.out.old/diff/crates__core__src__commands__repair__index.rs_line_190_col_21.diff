@@ -1,0 +1,21 @@
+--- crates/core/src/commands/repair/index.rs
++++ delete field time from struct IndexPack expression in repair_index
+@@ -182,17 +182,17 @@
+                     dropped_headers.push(id);
+                 }
+             }
+             Ok(header) => {
+                 let pack = IndexPack {
+                     blobs: header.into_blobs(),
+                     id,
+                     mark: marks.get(&id).copied().unwrap_or_default(),
+-                    time: times.get(&id).copied(),
++                     /* ~ changed by cargo-mutants ~ */
+                     ..Default::default()
+                 };
+                 if !dry_run {
+                     // keep the pack's mark: losing it would cancel the
+                     // prune deletion grace period (keep_marked)
+                     indexer.write().unwrap().add(pack)?;
+                 }
+             }

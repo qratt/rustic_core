@@ -1,0 +1,192 @@
+--- crates/core/src/commands/repair/index.rs
++++ replace repair_index -> RusticResult<()> with RusticResult::new(())
+@@ -44,188 +44,17 @@
+ // command flow past the 100-line lint threshold; splitting would only move
+ // code between helpers.
+ #[allow(clippy::too_many_lines)]
+ pub(crate) fn repair_index<S: Open>(
+     repo: &Repository<S>,
+     opts: RepairIndexOptions,
+     dry_run: bool,
+ ) -> RusticResult<()> {
+-    if repo.config().append_only == Some(true) {
+-        return Err(RusticError::new(
+-            ErrorKind::AppendOnly,
+-            "Repairing the index is not allowed in append-only repositories. Please disable append-only mode first, if you know what you are doing. Aborting.",
+-        ));
+-    }
+-
+-    let be = repo.dbe();
+-    let mut checker = PackChecker::new(repo)?;
+-    let mut ids: Vec<IndexId> = Vec::new();
+-    let mut buffers: Vec<(IndexFile, bool)> = Vec::new();
+-    // Pack marks (deletion grace / recovery state) are index metadata, not
+-    // pack data: rebuilding the index must not cancel them.
+-    let mut marks: HashMap<PackId, IndexMarkType> = HashMap::new();
+-    // pack timestamps live on the index entries; the rebuild re-reads headers
+-    // and must carry them over, else marked packs lose their grace timestamp
+-    // (check then reports "No time is set")
+-    let mut times: HashMap<PackId, jiff::Timestamp> = HashMap::new();
+-    let p = repo.progress_counter("reading index...");
+-    let index_ids: Vec<IndexId> = be
+-        .list(FileType::Index)?
+-        .into_iter()
+-        .map(IndexId::from)
+-        .collect();
+-    p.set_length(index_ids.len());
+-    for index_id in index_ids {
+-        // An undecryptable index file must not abort repair: the packs still
+-        // hold every blob and the rebuild below re-derives the entries
+-        // (restic's repair index rebuilds over damaged indexes likewise).
+-        let index = match be.get_file::<IndexFile>(&index_id) {
+-            Ok(index) => index,
+-            Err(err) => {
+-                warn!(
+-                    "unreadable index file {index_id}, removed and rebuilt from packs during repair: {err}"
+-                );
+-                // drop the unreadable file: its entries are re-derived from
+-                // the packs below, and leaving it would fail every later load
+-                be.remove(FileType::Index, &index_id, true)?;
+-                p.inc(1);
+-                continue;
+-            }
+-        };
+-        // `mark` is serde-skipped: it exists only as list membership and is
+-        // materialized per list here (mirrors IndexFile::all_packs)
+-        for (pk, mark_of) in index
+-            .packs
+-            .iter()
+-            .map(|p| (p, IndexMarkType::None))
+-            .chain(
+-                index
+-                    .packs_to_delete
+-                    .iter()
+-                    .map(|p| (p, IndexMarkType::Delete)),
+-            )
+-            .chain(
+-                index
+-                    .packs_to_recover
+-                    .iter()
+-                    .map(|p| (p, IndexMarkType::Recover)),
+-            )
+-        {
+-            // prefer the marked entry: the same pack can appear live in one
+-            // index file and marked in another (interrupted-prune state)
+-            let mark = marks.entry(pk.id).or_insert(IndexMarkType::None);
+-            if mark_of != IndexMarkType::None && *mark == IndexMarkType::None {
+-                *mark = mark_of;
+-            }
+-            if let Some(t) = pk.time {
+-                if mark_of == IndexMarkType::None {
+-                    _ = times.entry(pk.id).or_insert(t);
+-                } else {
+-                    // check reads the marked list for the grace timestamp;
+-                    // if the two entries disagree, the marked time wins
+-                    _ = times.insert(pk.id, t);
+-                }
+-            }
+-        }
+-        let (new_index, changed) = checker.check_pack(index, opts.read_all);
+-        ids.push(index_id);
+-        buffers.push((new_index, changed));
+-    }
+-    checker.resolve_promotions(&mut buffers);
+-    p.finish();
+-    for ((new_index, changed), index_id) in buffers.into_iter().zip(ids) {
+-        match (changed, dry_run) {
+-            (true, true) => info!("would have modified index file {index_id}"),
+-            (true, false) => {
+-                if !new_index.is_empty() {
+-                    _ = be.save_file(&new_index)?;
+-                }
+-                be.remove(FileType::Index, &index_id, true)?;
+-            }
+-            (false, _) => {} // nothing to do
+-        }
+-    }
+-
+-    let pack_read_header = checker.into_pack_to_read();
+-    repo.warm_up_wait(pack_read_header.iter().map(|(id, _, _, _)| *id))?;
+-
+-    let indexer = Indexer::new(be.clone()).into_shared();
+-    let p = repo.progress_counter("reading pack headers");
+-
+-    p.set_length(pack_read_header.len());
+-    let mut dropped_headers: Vec<PackId> = Vec::new();
+-    for (id, size_hint, packsize, original) in pack_read_header {
+-        debug!("reading pack {id}...");
+-        match PackHeader::from_file(be, id, size_hint, packsize) {
+-            Err(err) => {
+-                // Sizes match but the header is unreadable: dormant header damage —
+-                // the payload is likely intact and the header is redundant for normal
+-                // operations. Keep the index entry instead of dropping it (dropping
+-                // turns a fully recoverable repo into exit-0 loss under --read-all).
+-                // Verify integrity with 'check --read-data'.
+-                if let Some(orig) = original {
+-                    if dry_run {
+-                        info!(
+-                            "would have kept index entry for pack {id} (header unreadable, sizes match)"
+-                        );
+-                    } else {
+-                        warn!(
+-                            "error reading pack {id} header (-> keeping index entry, sizes match): {}",
+-                            err.display_log()
+-                        );
+-                        indexer.write().unwrap().add(orig)?;
+-                    }
+-                } else {
+-                    warn!(
+-                        "error reading pack {id} (-> removing from index): {}",
+-                        err.display_log()
+-                    );
+-                    dropped_headers.push(id);
+-                }
+-            }
+-            Ok(header) => {
+-                let pack = IndexPack {
+-                    blobs: header.into_blobs(),
+-                    id,
+-                    mark: marks.get(&id).copied().unwrap_or_default(),
+-                    time: times.get(&id).copied(),
+-                    ..Default::default()
+-                };
+-                if !dry_run {
+-                    // keep the pack's mark: losing it would cancel the
+-                    // prune deletion grace period (keep_marked)
+-                    indexer.write().unwrap().add(pack)?;
+-                }
+-            }
+-        }
+-        p.inc(1);
+-    }
+-    indexer.write().unwrap().finalize()?;
+-    p.finish();
+-
+-    if !dry_run && !dropped_headers.is_empty() {
+-        let mut ids: Vec<String> = dropped_headers.iter().map(ToString::to_string).collect();
+-        let total = ids.len();
+-        ids.truncate(10);
+-        warn!(
+-            "repair index dropped {total} pack(s) with unreadable headers from the index; \
+-             snapshots or trees referencing them are now unreachable (check/restore will fail \
+-             with 'blob ... is missing in index'). If the pack payloads are intact, copying to \
+-             a fresh repository ('rustic copy') recovers the data. Dropped: {}{}",
+-            ids.join(", "),
+-            if total > 10 {
+-                format!(" (showing 10 of {total})")
+-            } else {
+-                String::new()
+-            }
+-        );
+-    }
+-
+-    Ok(())
++    RusticResult::new(()) /* ~ changed by cargo-mutants ~ */
+ }
+ 
+ struct PackChecker {
+     packs: HashMap<PackId, u32>,
+     packs_to_read: Vec<(PackId, Option<u32>, u32, Option<IndexPack>)>,
+     /// pack id -> mark of the entry kept for it (first index file wins)
+     seen: HashMap<PackId, IndexMarkType>,
+     /// ids whose live entry arrived after a marked one (see `resolve_promotions`)

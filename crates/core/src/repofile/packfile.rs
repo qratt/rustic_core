@@ -268,8 +268,24 @@ impl PackHeader {
         let size_guess = size_hint.unwrap_or(0);
 
         // read (guessed) header + length field
-        let read_size = size_guess + constants::LENGTH_LEN;
-        let offset = pack_size - read_size;
+        let read_size = size_guess
+            .checked_add(constants::LENGTH_LEN)
+            .ok_or_else(|| {
+                RusticError::new(
+                    ErrorKind::Repository,
+                    format!("pack {id}: header size guess {size_guess} overflows"),
+                )
+            })?;
+        // A truncated/damaged pack can be smaller than the guessed read
+        // window: plain subtraction panics (debug overflow checks) or wraps
+        // (release) into an absurd offset. Report it as a clean error; the
+        // repair caller treats an unreadable header as "remove from index".
+        let offset = pack_size.checked_sub(read_size).ok_or_else(|| {
+            RusticError::new(
+                ErrorKind::Repository,
+                format!("pack {id}: file size {pack_size} smaller than header guess {read_size}"),
+            )
+        })?;
         let mut data = be.read_partial(FileType::Pack, &id, false, offset, read_size)?;
 
         // get header length from the file

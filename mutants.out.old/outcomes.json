@@ -1,0 +1,1290 @@
+{
+  "outcomes": [
+    {
+      "scenario": "Baseline",
+      "summary": "Success",
+      "log_path": "log/baseline.log",
+      "diff_path": null,
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 225.202459669,
+          "process_status": "Success",
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 37.76182362,
+          "process_status": "Success",
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/core/src/commands/repair/index.rs:52:5: replace repair_index -> RusticResult<()> with RusticResult::new()",
+          "package": "rustic_core",
+          "file": "crates/core/src/commands/repair/index.rs",
+          "function": {
+            "function_name": "repair_index",
+            "return_type": "-> RusticResult<()>",
+            "span": {
+              "start": {
+                "line": 32,
+                "column": 1
+              },
+              "end": {
+                "line": 224,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 52,
+              "column": 5
+            },
+            "end": {
+              "line": 223,
+              "column": 11
+            }
+          },
+          "replacement": "RusticResult::new()",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "Unviable",
+      "log_path": "log/crates__core__src__commands__repair__index.rs_line_52_col_5.log",
+      "diff_path": "diff/crates__core__src__commands__repair__index.rs_line_52_col_5.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 2.658022437,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/core/src/commands/repair/index.rs:52:5: replace repair_index -> RusticResult<()> with RusticResult::from_iter([()])",
+          "package": "rustic_core",
+          "file": "crates/core/src/commands/repair/index.rs",
+          "function": {
+            "function_name": "repair_index",
+            "return_type": "-> RusticResult<()>",
+            "span": {
+              "start": {
+                "line": 32,
+                "column": 1
+              },
+              "end": {
+                "line": 224,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 52,
+              "column": 5
+            },
+            "end": {
+              "line": 223,
+              "column": 11
+            }
+          },
+          "replacement": "RusticResult::from_iter([()])",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "Unviable",
+      "log_path": "log/crates__core__src__commands__repair__index.rs_line_52_col_5_001.log",
+      "diff_path": "diff/crates__core__src__commands__repair__index.rs_line_52_col_5_001.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 2.608795619,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/core/src/commands/repair/index.rs:52:5: replace repair_index -> RusticResult<()> with RusticResult::new(())",
+          "package": "rustic_core",
+          "file": "crates/core/src/commands/repair/index.rs",
+          "function": {
+            "function_name": "repair_index",
+            "return_type": "-> RusticResult<()>",
+            "span": {
+              "start": {
+                "line": 32,
+                "column": 1
+              },
+              "end": {
+                "line": 224,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 52,
+              "column": 5
+            },
+            "end": {
+              "line": 223,
+              "column": 11
+            }
+          },
+          "replacement": "RusticResult::new(())",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "Unviable",
+      "log_path": "log/crates__core__src__commands__repair__index.rs_line_52_col_5_002.log",
+      "diff_path": "diff/crates__core__src__commands__repair__index.rs_line_52_col_5_002.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 2.659829516,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/core/src/commands/repair/index.rs:52:5: replace repair_index -> RusticResult<()> with RusticResult::from(())",
+          "package": "rustic_core",
+          "file": "crates/core/src/commands/repair/index.rs",
+          "function": {
+            "function_name": "repair_index",
+            "return_type": "-> RusticResult<()>",
+            "span": {
+              "start": {
+                "line": 32,
+                "column": 1
+              },
+              "end": {
+                "line": 224,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 52,
+              "column": 5
+            },
+            "end": {
+              "line": 223,
+              "column": 11
+            }
+          },
+          "replacement": "RusticResult::from(())",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "Unviable",
+      "log_path": "log/crates__core__src__commands__repair__index.rs_line_52_col_5_003.log",
+      "diff_path": "diff/crates__core__src__commands__repair__index.rs_line_52_col_5_003.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 2.608922275,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/core/src/commands/repair/index.rs:52:34: replace == with != in repair_index",
+          "package": "rustic_core",
+          "file": "crates/core/src/commands/repair/index.rs",
+          "function": {
+            "function_name": "repair_index",
+            "return_type": "-> RusticResult<()>",
+            "span": {
+              "start": {
+                "line": 32,
+                "column": 1
+              },
+              "end": {
+                "line": 224,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 52,
+              "column": 34
+            },
+            "end": {
+              "line": 52,
+              "column": 36
+            }
+          },
+          "replacement": "!=",
+          "genre": "BinaryOperator"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__core__src__commands__repair__index.rs_line_52_col_34.log",
+      "diff_path": "diff/crates__core__src__commands__repair__index.rs_line_52_col_34.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 33.212682339,
+          "process_status": "Success",
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 25.115131503,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/core/src/commands/repair/index.rs:116:47: replace && with || in repair_index",
+          "package": "rustic_core",
+          "file": "crates/core/src/commands/repair/index.rs",
+          "function": {
+            "function_name": "repair_index",
+            "return_type": "-> RusticResult<()>",
+            "span": {
+              "start": {
+                "line": 32,
+                "column": 1
+              },
+              "end": {
+                "line": 224,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 116,
+              "column": 47
+            },
+            "end": {
+              "line": 116,
+              "column": 49
+            }
+          },
+          "replacement": "||",
+          "genre": "BinaryOperator"
+        }
+      },
+      "summary": "MissedMutant",
+      "log_path": "log/crates__core__src__commands__repair__index.rs_line_116_col_47.log",
+      "diff_path": "diff/crates__core__src__commands__repair__index.rs_line_116_col_47.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 32.493264472,
+          "process_status": "Success",
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 37.648355124,
+          "process_status": "Success",
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/core/src/commands/repair/index.rs:116:24: replace != with == in repair_index",
+          "package": "rustic_core",
+          "file": "crates/core/src/commands/repair/index.rs",
+          "function": {
+            "function_name": "repair_index",
+            "return_type": "-> RusticResult<()>",
+            "span": {
+              "start": {
+                "line": 32,
+                "column": 1
+              },
+              "end": {
+                "line": 224,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 116,
+              "column": 24
+            },
+            "end": {
+              "line": 116,
+              "column": 26
+            }
+          },
+          "replacement": "==",
+          "genre": "BinaryOperator"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__core__src__commands__repair__index.rs_line_116_col_24.log",
+      "diff_path": "diff/crates__core__src__commands__repair__index.rs_line_116_col_24.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 32.842691921,
+          "process_status": "Success",
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 25.473549387,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/core/src/commands/repair/index.rs:116:56: replace == with != in repair_index",
+          "package": "rustic_core",
+          "file": "crates/core/src/commands/repair/index.rs",
+          "function": {
+            "function_name": "repair_index",
+            "return_type": "-> RusticResult<()>",
+            "span": {
+              "start": {
+                "line": 32,
+                "column": 1
+              },
+              "end": {
+                "line": 224,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 116,
+              "column": 56
+            },
+            "end": {
+              "line": 116,
+              "column": 58
+            }
+          },
+          "replacement": "!=",
+          "genre": "BinaryOperator"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__core__src__commands__repair__index.rs_line_116_col_56.log",
+      "diff_path": "diff/crates__core__src__commands__repair__index.rs_line_116_col_56.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 32.847170657,
+          "process_status": "Success",
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 25.162120743,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/core/src/commands/repair/index.rs:120:28: replace == with != in repair_index",
+          "package": "rustic_core",
+          "file": "crates/core/src/commands/repair/index.rs",
+          "function": {
+            "function_name": "repair_index",
+            "return_type": "-> RusticResult<()>",
+            "span": {
+              "start": {
+                "line": 32,
+                "column": 1
+              },
+              "end": {
+                "line": 224,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 120,
+              "column": 28
+            },
+            "end": {
+              "line": 120,
+              "column": 30
+            }
+          },
+          "replacement": "!=",
+          "genre": "BinaryOperator"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__core__src__commands__repair__index.rs_line_120_col_28.log",
+      "diff_path": "diff/crates__core__src__commands__repair__index.rs_line_120_col_28.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 32.89846921,
+          "process_status": "Success",
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 25.21039349,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/core/src/commands/repair/index.rs:139:20: delete ! in repair_index",
+          "package": "rustic_core",
+          "file": "crates/core/src/commands/repair/index.rs",
+          "function": {
+            "function_name": "repair_index",
+            "return_type": "-> RusticResult<()>",
+            "span": {
+              "start": {
+                "line": 32,
+                "column": 1
+              },
+              "end": {
+                "line": 224,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 139,
+              "column": 20
+            },
+            "end": {
+              "line": 139,
+              "column": 21
+            }
+          },
+          "replacement": "",
+          "genre": "UnaryOperator"
+        }
+      },
+      "summary": "MissedMutant",
+      "log_path": "log/crates__core__src__commands__repair__index.rs_line_139_col_20.log",
+      "diff_path": "diff/crates__core__src__commands__repair__index.rs_line_139_col_20.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 32.883917603,
+          "process_status": "Success",
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 37.048383348,
+          "process_status": "Success",
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/core/src/commands/repair/index.rs:187:21: delete field blobs from struct IndexPack expression in repair_index",
+          "package": "rustic_core",
+          "file": "crates/core/src/commands/repair/index.rs",
+          "function": {
+            "function_name": "repair_index",
+            "return_type": "-> RusticResult<()>",
+            "span": {
+              "start": {
+                "line": 32,
+                "column": 1
+              },
+              "end": {
+                "line": 224,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 187,
+              "column": 21
+            },
+            "end": {
+              "line": 187,
+              "column": 48
+            }
+          },
+          "replacement": "",
+          "genre": "StructField"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__core__src__commands__repair__index.rs_line_187_col_21.log",
+      "diff_path": "diff/crates__core__src__commands__repair__index.rs_line_187_col_21.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 32.585990268,
+          "process_status": "Success",
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 30.345550835,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/core/src/commands/repair/index.rs:188:21: delete field id from struct IndexPack expression in repair_index",
+          "package": "rustic_core",
+          "file": "crates/core/src/commands/repair/index.rs",
+          "function": {
+            "function_name": "repair_index",
+            "return_type": "-> RusticResult<()>",
+            "span": {
+              "start": {
+                "line": 32,
+                "column": 1
+              },
+              "end": {
+                "line": 224,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 188,
+              "column": 21
+            },
+            "end": {
+              "line": 188,
+              "column": 24
+            }
+          },
+          "replacement": "",
+          "genre": "StructField"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__core__src__commands__repair__index.rs_line_188_col_21.log",
+      "diff_path": "diff/crates__core__src__commands__repair__index.rs_line_188_col_21.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 32.492781736,
+          "process_status": "Success",
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 25.421372236,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/core/src/commands/repair/index.rs:189:21: delete field mark from struct IndexPack expression in repair_index",
+          "package": "rustic_core",
+          "file": "crates/core/src/commands/repair/index.rs",
+          "function": {
+            "function_name": "repair_index",
+            "return_type": "-> RusticResult<()>",
+            "span": {
+              "start": {
+                "line": 32,
+                "column": 1
+              },
+              "end": {
+                "line": 224,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 189,
+              "column": 21
+            },
+            "end": {
+              "line": 189,
+              "column": 71
+            }
+          },
+          "replacement": "",
+          "genre": "StructField"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__core__src__commands__repair__index.rs_line_189_col_21.log",
+      "diff_path": "diff/crates__core__src__commands__repair__index.rs_line_189_col_21.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 33.14075708,
+          "process_status": "Success",
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 25.562410211,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/core/src/commands/repair/index.rs:190:21: delete field time from struct IndexPack expression in repair_index",
+          "package": "rustic_core",
+          "file": "crates/core/src/commands/repair/index.rs",
+          "function": {
+            "function_name": "repair_index",
+            "return_type": "-> RusticResult<()>",
+            "span": {
+              "start": {
+                "line": 32,
+                "column": 1
+              },
+              "end": {
+                "line": 224,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 190,
+              "column": 21
+            },
+            "end": {
+              "line": 190,
+              "column": 51
+            }
+          },
+          "replacement": "",
+          "genre": "StructField"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__core__src__commands__repair__index.rs_line_190_col_21.log",
+      "diff_path": "diff/crates__core__src__commands__repair__index.rs_line_190_col_21.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 33.040754845,
+          "process_status": "Success",
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 25.217984865,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/core/src/commands/repair/index.rs:193:20: delete ! in repair_index",
+          "package": "rustic_core",
+          "file": "crates/core/src/commands/repair/index.rs",
+          "function": {
+            "function_name": "repair_index",
+            "return_type": "-> RusticResult<()>",
+            "span": {
+              "start": {
+                "line": 32,
+                "column": 1
+              },
+              "end": {
+                "line": 224,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 193,
+              "column": 20
+            },
+            "end": {
+              "line": 193,
+              "column": 21
+            }
+          },
+          "replacement": "",
+          "genre": "UnaryOperator"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__core__src__commands__repair__index.rs_line_193_col_20.log",
+      "diff_path": "diff/crates__core__src__commands__repair__index.rs_line_193_col_20.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 32.749711021,
+          "process_status": "Success",
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 25.174240339,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/core/src/commands/repair/index.rs:205:17: replace && with || in repair_index",
+          "package": "rustic_core",
+          "file": "crates/core/src/commands/repair/index.rs",
+          "function": {
+            "function_name": "repair_index",
+            "return_type": "-> RusticResult<()>",
+            "span": {
+              "start": {
+                "line": 32,
+                "column": 1
+              },
+              "end": {
+                "line": 224,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 205,
+              "column": 17
+            },
+            "end": {
+              "line": 205,
+              "column": 19
+            }
+          },
+          "replacement": "||",
+          "genre": "BinaryOperator"
+        }
+      },
+      "summary": "MissedMutant",
+      "log_path": "log/crates__core__src__commands__repair__index.rs_line_205_col_17.log",
+      "diff_path": "diff/crates__core__src__commands__repair__index.rs_line_205_col_17.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 32.513901259,
+          "process_status": "Success",
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 37.324982391,
+          "process_status": "Success",
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/core/src/commands/repair/index.rs:205:8: delete ! in repair_index",
+          "package": "rustic_core",
+          "file": "crates/core/src/commands/repair/index.rs",
+          "function": {
+            "function_name": "repair_index",
+            "return_type": "-> RusticResult<()>",
+            "span": {
+              "start": {
+                "line": 32,
+                "column": 1
+              },
+              "end": {
+                "line": 224,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 205,
+              "column": 8
+            },
+            "end": {
+              "line": 205,
+              "column": 9
+            }
+          },
+          "replacement": "",
+          "genre": "UnaryOperator"
+        }
+      },
+      "summary": "MissedMutant",
+      "log_path": "log/crates__core__src__commands__repair__index.rs_line_205_col_8.log",
+      "diff_path": "diff/crates__core__src__commands__repair__index.rs_line_205_col_8.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 32.800160094,
+          "process_status": "Success",
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 37.162065922,
+          "process_status": "Success",
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/core/src/commands/repair/index.rs:205:20: delete ! in repair_index",
+          "package": "rustic_core",
+          "file": "crates/core/src/commands/repair/index.rs",
+          "function": {
+            "function_name": "repair_index",
+            "return_type": "-> RusticResult<()>",
+            "span": {
+              "start": {
+                "line": 32,
+                "column": 1
+              },
+              "end": {
+                "line": 224,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 205,
+              "column": 20
+            },
+            "end": {
+              "line": 205,
+              "column": 21
+            }
+          },
+          "replacement": "",
+          "genre": "UnaryOperator"
+        }
+      },
+      "summary": "MissedMutant",
+      "log_path": "log/crates__core__src__commands__repair__index.rs_line_205_col_20.log",
+      "diff_path": "diff/crates__core__src__commands__repair__index.rs_line_205_col_20.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 32.592596151,
+          "process_status": "Success",
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 37.154926695,
+          "process_status": "Success",
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/core/src/commands/repair/index.rs:255:9: replace PackChecker::check_pack -> (IndexFile, bool) with (Default::default(), true)",
+          "package": "rustic_core",
+          "file": "crates/core/src/commands/repair/index.rs",
+          "function": {
+            "function_name": "PackChecker::check_pack",
+            "return_type": "-> (IndexFile, bool)",
+            "span": {
+              "start": {
+                "line": 254,
+                "column": 5
+              },
+              "end": {
+                "line": 314,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 255,
+              "column": 9
+            },
+            "end": {
+              "line": 313,
+              "column": 29
+            }
+          },
+          "replacement": "(Default::default(), true)",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__core__src__commands__repair__index.rs_line_255_col_9.log",
+      "diff_path": "diff/crates__core__src__commands__repair__index.rs_line_255_col_9.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 33.045544483,
+          "process_status": "Success",
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 25.265648627,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/core/src/commands/repair/index.rs:255:9: replace PackChecker::check_pack -> (IndexFile, bool) with (Default::default(), false)",
+          "package": "rustic_core",
+          "file": "crates/core/src/commands/repair/index.rs",
+          "function": {
+            "function_name": "PackChecker::check_pack",
+            "return_type": "-> (IndexFile, bool)",
+            "span": {
+              "start": {
+                "line": 254,
+                "column": 5
+              },
+              "end": {
+                "line": 314,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 255,
+              "column": 9
+            },
+            "end": {
+              "line": 313,
+              "column": 29
+            }
+          },
+          "replacement": "(Default::default(), false)",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__core__src__commands__repair__index.rs_line_255_col_9_001.log",
+      "diff_path": "diff/crates__core__src__commands__repair__index.rs_line_255_col_9_001.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 33.098890088,
+          "process_status": "Success",
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 24.667948153,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=rustic_core@0.14.0"
+          ]
+        }
+      ]
+    }
+  ],
+  "total_mutants": 20,
+  "missed": 5,
+  "caught": 11,
+  "timeout": 0,
+  "unviable": 4,
+  "success": 0,
+  "start_time": "2026-12-14T13:55:00.492395069Z",
+  "end_time": null,
+  "cargo_mutants_version": "27.1.0"
+}

@@ -1,0 +1,21 @@
+--- crates/core/src/commands/repair/index.rs
++++ replace == with != in repair_index
+@@ -108,17 +108,17 @@
+                     .packs_to_recover
+                     .iter()
+                     .map(|p| (p, IndexMarkType::Recover)),
+             )
+         {
+             // prefer the marked entry: the same pack can appear live in one
+             // index file and marked in another (interrupted-prune state)
+             let mark = marks.entry(pk.id).or_insert(IndexMarkType::None);
+-            if mark_of != IndexMarkType::None && *mark == IndexMarkType::None {
++            if mark_of != IndexMarkType::None && *mark != /* ~ changed by cargo-mutants ~ */ IndexMarkType::None {
+                 *mark = mark_of;
+             }
+             if let Some(t) = pk.time {
+                 if mark_of == IndexMarkType::None {
+                     _ = times.entry(pk.id).or_insert(t);
+                 } else {
+                     // check reads the marked list for the grace timestamp;
+                     // if the two entries disagree, the marked time wins
