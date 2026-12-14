@@ -702,9 +702,7 @@ fn check_trees<S: Open>(
 ///
 /// * If the pack is invalid
 ///
-/// # Panics
-///
-/// * If zstd decompression fails.
+#[allow(clippy::too_many_lines)] // grew by the decompress-failure arm; keep the diff minimal
 fn check_pack(
     be: &impl DecryptReadBackend,
     index_pack: IndexPack,
@@ -741,7 +739,19 @@ fn check_pack(
 
             // TODO: this is identical to backend/decrypt.rs; unify these two parts!
             if let Some(length) = blob.uncompressed_length {
-                blob_data = decode_all(&*blob_data).unwrap();
+                // a crypto-valid but malformed compressed payload (crafted
+                // repo) must be reported, not panic
+                match decode_all(&*blob_data) {
+                    Ok(data) => blob_data = data,
+                    Err(source) => {
+                        collector.add_error(CheckError::PackBlobDecompressFailed {
+                            id,
+                            blob_id,
+                            source: RusticError::from(ErrorKind::Internal, source).ask_report(),
+                        });
+                        continue;
+                    }
+                }
                 if blob_data.len() != length.get() as usize {
                     collector.add_error(CheckError::PackBlobLengthMismatch { id, blob_id });
                 }
@@ -948,6 +958,12 @@ pub enum CheckError {
         id: PackId,
         blob_id: BlobId,
         comp_id: BlobId,
+    },
+    /// pack {id}, blob {blob_id}: decompression failed: {source}
+    PackBlobDecompressFailed {
+        id: PackId,
+        blob_id: BlobId,
+        source: Box<RusticError>,
     },
 }
 
