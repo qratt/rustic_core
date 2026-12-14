@@ -29,6 +29,7 @@ use {
             backup::BackupOptions, check::CheckOptions, config::ConfigOptions, key::KeyOptions,
             repair::snapshots::RepairSnapshotsOptions, restore::RestoreOptions,
         },
+        crypto::hasher::hash,
         error::RusticResult,
         repofile::{
             Metadata, Node, NodeType,
@@ -215,7 +216,7 @@ fn walk(dir: &std::path::Path, prefix: &str, out: &mut Vec<String>) -> Result<()
 fn probe(
     variant: &str,
     crafted_nodes: Vec<Node>,
-    expected_check: &str,
+    expected_check: Option<&str>,
     expected_restore_err: Option<&str>,
 ) -> Result<()> {
     // --- setup: repo + baseline backup (see MemBackend doc for why not an
@@ -281,10 +282,16 @@ fn probe(
     for line in &dump {
         println!("check: {line}");
     }
-    assert!(
-        dump.iter().any(|d| d.contains(expected_check)),
-        "check did not report {expected_check}; got:\n{dump:#?}"
-    );
+    match expected_check {
+        Some(expected) => assert!(
+            dump.iter().any(|d| d.contains(expected)),
+            "check did not report {expected}; got:\n{dump:#?}"
+        ),
+        None => assert!(
+            dump.is_empty(),
+            "check unexpectedly reported errors: {dump:#?}"
+        ),
+    }
 
     // --- ls
     match repo.node_from_snapshot_path(&snap_expr, |_| true) {
@@ -377,7 +384,7 @@ fn probe_file_has_no_content() -> Result<()> {
     probe(
         "file_no_content",
         vec![file_node("nofile", 5)],
-        "FileHasNoContent",
+        Some("FileHasNoContent"),
         Some("doesn't have a content"),
     )
 }
@@ -386,7 +393,12 @@ fn probe_file_has_no_content() -> Result<()> {
 fn probe_file_blob_null_id() -> Result<()> {
     let mut node = file_node("nullid", 5);
     node.content = Some(vec![DataId::default()]);
-    probe("file_blob_null_id", vec![node], "FileBlobHasNullId", None)
+    probe(
+        "file_blob_null_id",
+        vec![node],
+        Some("FileBlobHasNullId"),
+        None,
+    )
 }
 
 #[test]
@@ -396,21 +408,26 @@ fn probe_file_blob_not_in_index() -> Result<()> {
     probe(
         "file_blob_not_in_index",
         vec![node],
-        "FileBlobNotInIndex",
+        Some("FileBlobNotInIndex"),
         None,
     )
 }
 
 #[test]
 fn probe_dir_no_subtree() -> Result<()> {
-    probe("dir_no_subtree", vec![dir_node("nodir")], "NoSubTree", None)
+    probe(
+        "dir_no_subtree",
+        vec![dir_node("nodir")],
+        Some("NoSubTree"),
+        None,
+    )
 }
 
 #[test]
 fn probe_dir_null_subtree() -> Result<()> {
     let mut node = dir_node("nullsub");
     node.subtree = Some(TreeId::default());
-    probe("dir_null_subtree", vec![node], "NullSubTree", None)
+    probe("dir_null_subtree", vec![node], Some("NullSubTree"), None)
 }
 
 #[test]
@@ -420,8 +437,24 @@ fn probe_dir_subtree_missing_in_index() -> Result<()> {
     probe(
         "dir_subtree_missing_in_index",
         vec![node],
-        "SubTreeMissingInIndex",
+        Some("SubTreeMissingInIndex"),
         None,
+    )
+}
+
+#[test]
+fn probe_file_size_mismatch() -> Result<()> {
+    // blob id of file.txt ("hello probe\n" -> single chunk, 11 B)
+    let blob = DataId::from(hash(b"hello probe\n"));
+    let mut node = file_node("short", 100);
+    node.content = Some(vec![blob]);
+    // check does not verify file size against content length (blind spot),
+    // so expect NO check error; restore must refuse the inconsistent file.
+    probe(
+        "file_size_mismatch",
+        vec![node],
+        None,
+        Some("content adds up to"),
     )
 }
 

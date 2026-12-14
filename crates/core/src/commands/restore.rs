@@ -877,6 +877,8 @@ impl RestorePlan {
                 }
             }
 
+        let name_str = name.display().to_string();
+
         // A file node without content but with non-zero size references
         // unrecoverable data: refuse instead of silently writing a truncated
         // (0 B) file. `check` reports this as `FileHasNoContent`; a zero-size
@@ -884,9 +886,9 @@ impl RestorePlan {
         if file.content.is_none() && file.meta.size > 0 {
             return Err(RusticError::new(
                 ErrorKind::Repository,
-                "file `{name}` doesn't have a content",
+                format!("file `{name_str}` doesn't have a content"),
             )
-            .attach_context("file", name.display().to_string()));
+            .attach_context("file", name_str));
         }
         let file_idx = self.names.len();
         // A path that cannot be resolved counts as existing, which writes zeros rather than
@@ -922,6 +924,21 @@ impl RestorePlan {
             }
 
             file_pos += length;
+        }
+
+        // The stored size must match the summed blob lengths: shorter content
+        // would silently restore a truncated file (`check` does not verify
+        // tree-level size consistency). Valid trees always satisfy this —
+        // backup stores the real content length.
+        if file_pos != file.meta.size {
+            return Err(RusticError::new(
+                ErrorKind::Repository,
+                format!(
+                    "file `{}` has a stored size of {} bytes, but its content adds up to {} bytes",
+                    name_str, file.meta.size, file_pos
+                ),
+            )
+            .attach_context("file", name_str));
         }
 
         self.file_lengths.push(file_pos);
