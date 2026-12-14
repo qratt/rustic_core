@@ -11,7 +11,7 @@ use crate::{
     },
     error::{ErrorKind, RusticError, RusticResult},
     index::{GlobalIndex, binarysorted::IndexCollector, indexer::Indexer},
-    repofile::{IndexFile, IndexPack, PackHeader, PackHeaderRef, packfile::PackId},
+    repofile::{IndexFile, IndexId, IndexPack, PackHeader, PackHeaderRef, packfile::PackId},
     repository::{Open, Repository},
 };
 
@@ -71,8 +71,25 @@ pub(crate) fn repair_index<S: Open>(
     let mut checker = PackChecker::new(repo)?;
 
     let p = repo.progress_counter("reading index...");
-    for index in be.stream_all::<IndexFile>(&p)? {
-        let (index_id, index) = index?;
+    let index_ids: Vec<_> = be.list_with_size(FileType::Index)?;
+    p.set_length(index_ids.len());
+    for (index_id, _) in index_ids {
+        // An unreadable index file must not abort the repair: rebuild it
+        // from the pack contents (the source of truth for index entries).
+        // Propagating the error leaves the repo unrecoverable via repair
+        // (loud dead end), and with a warm cache it previously exited
+        // silently with "nothing to do" while the backend stayed corrupt.
+        let index = match be.get_file::<IndexFile>(&IndexId::from(index_id)) {
+            Ok(index) => index,
+            Err(err) => {
+                warn!(
+                    "index file {index_id} unreadable, rebuilding from packs: {}",
+                    err.display_log()
+                );
+                IndexFile::default()
+            }
+        };
+        p.inc(1);
         let (new_index, changed) = checker.check_pack(index, opts.read_all);
         match (changed, dry_run) {
             (true, true) => info!("would have modified index file {index_id}"),
