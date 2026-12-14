@@ -60,7 +60,7 @@ pub(crate) fn repair_index<S: Open>(
     // pack timestamps live on the index entries; the rebuild re-reads headers
     // and must carry them over, else marked packs lose their grace timestamp
     // (check then reports "No time is set")
-    let mut times: HashMap<PackId, crate::jiff::Timestamp> = HashMap::new();
+    let mut times: HashMap<PackId, jiff::Timestamp> = HashMap::new();
     let p = repo.progress_counter("reading index...");
     for index in be.stream_all::<IndexFile>(&p)? {
         let (index_id, index) = index?;
@@ -93,12 +93,12 @@ pub(crate) fn repair_index<S: Open>(
                 *mark = mark_of;
             }
             if let Some(t) = pk.time {
-                if mark_of != IndexMarkType::None {
+                if mark_of == IndexMarkType::None {
+                    _ = times.entry(pk.id).or_insert(t);
+                } else {
                     // check reads the marked list for the grace timestamp;
                     // if the two entries disagree, the marked time wins
-                    times.insert(pk.id, t);
-                } else {
-                    _ = times.entry(pk.id).or_insert(t);
+                    _ = times.insert(pk.id, t);
                 }
             }
         }
@@ -432,7 +432,7 @@ mod tests {
         let p = repo.progress_counter("reading index...");
         let mut survived = false;
         for index in be.stream_all::<IndexFile>(&p)? {
-            for pk in index?.1.packs_to_delete.iter() {
+            for pk in &index?.1.packs_to_delete {
                 if pk.id == pack_id {
                     survived = true;
                     assert_eq!(
@@ -444,6 +444,88 @@ mod tests {
             }
         }
         assert!(survived, "repair index --read-all dropped the Delete mark");
+        Ok(())
+    }
+
+    /// A pack marked in two ways at once (interrupted prune wrote a delete
+    /// mark and a recover mark for the same id): the first mark must win -
+    /// the `&&` guard in the mark loop must not be flipped to `||`, which
+    /// would let the later recover entry overwrite the delete mark. The
+    /// grace timestamp in this conflict is unspecified (last marked entry's
+    /// time wins) and deliberately not pinned here.
+    #[test]
+    fn repair_index_read_all_keeps_first_mark_on_conflict() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let cache = dir.path().join("cache");
+        let backends = RepositoryBackends::new(Arc::new(MemBackend::default()), None);
+        let options = RepositoryOptions::default().cache_dir(cache);
+        let creds = Credentials::password("probe");
+        let src = tempdir()?;
+        fs::write(src.path().join("f.txt"), b"mark probe\n")?;
+        let repo = Repository::new(&options, &backends)?
+            .init(&creds, &KeyOptions::default(), &ConfigOptions::default())?
+            .to_indexed_ids()?;
+        let paths = PathList::from_iter(Some(src.path().to_path_buf())).sanitize()?;
+        let _snap = repo.backup(
+            &BackupOptions::default().as_path(PathBuf::from("root")),
+            &paths,
+            SnapshotOptions::default().to_snapshot()?,
+        )?;
+        let repo = repo.to_indexed()?;
+        let be = repo.dbe();
+
+        let p = repo.progress_counter("listing index...");
+        let mut chosen: Option<IndexPack> = None;
+        for index in be.stream_all::<IndexFile>(&p)? {
+            if let Some(pk) = index?.1.packs.first() {
+                chosen = Some(pk.clone());
+                break;
+            }
+        }
+        let Some(mut pack) = chosen else {
+            anyhow::bail!("no pack in index");
+        };
+        let pack_id = pack.id;
+
+        pack.mark = IndexMarkType::Delete;
+        pack.time = Some(jiff::Timestamp::now());
+        let pack_recover = IndexPack {
+            id: pack_id,
+            mark: IndexMarkType::Recover,
+            time: Some(jiff::Timestamp::now() + jiff::Span::new().seconds(5)),
+            ..Default::default()
+        };
+        // both entries in ONE index file: the mark loop chains
+        // packs_to_delete before packs_to_recover, so the conflict order is
+        // deterministic (two files would race on stream order)
+        let mut marked = IndexFile::default();
+        marked.packs_to_delete.push(pack);
+        marked.packs_to_recover.push(pack_recover);
+        _ = be.save_file(&marked)?;
+
+        repair_index(&repo, RepairIndexOptions { read_all: true }, false)?;
+
+        let p = repo.progress_counter("reading index...");
+        let mut kept_delete = false;
+        let mut recovered = false;
+        for index in be.stream_all::<IndexFile>(&p)? {
+            let idx = index?.1;
+            for pk in &idx.packs_to_delete {
+                if pk.id == pack_id {
+                    kept_delete = true;
+                }
+            }
+            for pk in &idx.packs_to_recover {
+                if pk.id == pack_id {
+                    recovered = true;
+                }
+            }
+        }
+        assert!(
+            kept_delete,
+            "the Delete mark was overwritten by the Recover mark"
+        );
+        assert!(!recovered, "the Recover mark leaked into packs_to_recover");
         Ok(())
     }
 }
