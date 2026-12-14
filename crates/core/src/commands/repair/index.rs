@@ -81,28 +81,36 @@ pub(crate) fn repair_index<S: Open>(
         // Propagating the error leaves the repo unrecoverable via repair
         // (loud dead end), and with a warm cache it previously exited
         // silently with "nothing to do" while the backend stayed corrupt.
-        let index = match be.get_file::<IndexFile>(&IndexId::from(index_id)) {
-            Ok(index) => index,
+        p.inc(1);
+        match be.get_file::<IndexFile>(&IndexId::from(index_id)) {
+            Ok(index) => {
+                let (new_index, changed) = checker.check_pack(index, opts.read_all);
+                match (changed, dry_run) {
+                    (true, true) => info!("would have modified index file {index_id}"),
+                    (true, false) => {
+                        if !new_index.is_empty() {
+                            _ = be.save_file(&new_index)?;
+                        }
+                        be.remove(FileType::Index, &index_id, true)?;
+                    }
+                    (false, _) => {} // nothing to do
+                }
+            }
             Err(err) => {
                 warn!(
                     "index file {index_id} unreadable, rebuilding from packs: {}",
                     err.display_log()
                 );
                 rebuild_from_packs = true;
-                IndexFile::default()
-            }
-        };
-        p.inc(1);
-        let (new_index, changed) = checker.check_pack(index, opts.read_all);
-        match (changed, dry_run) {
-            (true, true) => info!("would have modified index file {index_id}"),
-            (true, false) => {
-                if !new_index.is_empty() {
-                    _ = be.save_file(&new_index)?;
+                // check_pack cannot judge an unreadable file (an empty index
+                // counts as "unchanged"), so remove it outright; the pack
+                // scan below recreates the index from the payloads.
+                if dry_run {
+                    info!("would have modified index file {index_id}");
+                } else {
+                    be.remove(FileType::Index, &index_id, true)?;
                 }
-                be.remove(FileType::Index, &index_id, true)?;
             }
-            (false, _) => {} // nothing to do
         }
     }
     p.finish();
