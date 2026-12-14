@@ -57,6 +57,10 @@ pub(crate) fn repair_index<S: Open>(
     // Pack marks (deletion grace / recovery state) are index metadata, not
     // pack data: rebuilding the index must not cancel them.
     let mut marks: HashMap<PackId, IndexMarkType> = HashMap::new();
+    // pack timestamps live on the index entries; the rebuild re-reads headers
+    // and must carry them over, else marked packs lose their grace timestamp
+    // (check then reports "No time is set")
+    let mut times: HashMap<PackId, crate::jiff::Timestamp> = HashMap::new();
     let p = repo.progress_counter("reading index...");
     for index in be.stream_all::<IndexFile>(&p)? {
         let (index_id, index) = index?;
@@ -87,6 +91,9 @@ pub(crate) fn repair_index<S: Open>(
             let mark = marks.entry(pk.id).or_insert(IndexMarkType::None);
             if mark_of != IndexMarkType::None && *mark == IndexMarkType::None {
                 *mark = mark_of;
+            }
+            if pk.time.is_some() {
+                _ = times.entry(pk.id).or_insert(pk.time.unwrap());
             }
         }
         let (new_index, changed) = checker.check_pack(index, opts.read_all);
@@ -124,6 +131,7 @@ pub(crate) fn repair_index<S: Open>(
                     blobs: header.into_blobs(),
                     id,
                     mark: marks.get(&id).copied().unwrap_or_default(),
+                    time: times.get(&id).copied(),
                     ..Default::default()
                 };
                 if !dry_run {
@@ -406,7 +414,8 @@ mod tests {
 
         // an index file marking that pack Delete (interrupted-prune state)
         pack.mark = IndexMarkType::Delete;
-        pack.time = Some(jiff::Timestamp::now());
+        let pack_time = jiff::Timestamp::now();
+        pack.time = Some(pack_time);
         let mut marked = IndexFile::default();
         marked.packs_to_delete.push(pack);
         _ = be.save_file(&marked)?;
@@ -417,8 +426,15 @@ mod tests {
         let p = repo.progress_counter("reading index...");
         let mut survived = false;
         for index in be.stream_all::<IndexFile>(&p)? {
-            if index?.1.packs_to_delete.iter().any(|pk| pk.id == pack_id) {
-                survived = true;
+            for pk in index?.1.packs_to_delete.iter() {
+                if pk.id == pack_id {
+                    survived = true;
+                    assert_eq!(
+                        pk.time,
+                        Some(pack_time),
+                        "repair index --read-all dropped the pack timestamp"
+                    );
+                }
             }
         }
         assert!(survived, "repair index --read-all dropped the Delete mark");
