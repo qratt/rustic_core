@@ -693,3 +693,164 @@ fn run_chaos_case(lcg: &mut Lcg, _case: u64) -> Result<String> {
         short(&repair_out),
     ))
 }
+
+/// Plant a random tree (plus optional extra nodes) through the modifier and
+/// return its id.
+fn plant_random<S: crate::repository::IndexedFull>(
+    lcg: &mut Lcg,
+    repo: &Repository<S>,
+    root: TreeId,
+    extra_nodes: Vec<Node>,
+) -> RusticResult<TreeId> {
+    let valid_blob = DataId::from(hash(b"hello probe\n"));
+    let mut crafted = Tree::new();
+    for n in extra_nodes {
+        crafted.add(n);
+    }
+    for n in chaos_nodes(lcg, valid_blob, root) {
+        crafted.add(n);
+    }
+    let be = repo.dbe();
+    let modifier = TreeModifier::new(be, repo.index(), repo.config(), false)?;
+    let mut planter = Planter { tree: crafted };
+    let change = modifier.modify_tree(PathBuf::new(), root, &mut planter)?;
+    modifier.finalize()?;
+    match change {
+        ModifierChange::Changed(id) => Ok(id),
+        other => Err(RusticError::new(
+            ErrorKind::Internal,
+            format!("planting failed: {other:?}"),
+        )),
+    }
+}
+
+fn dir_with_subtree(name: &str, sub: TreeId) -> Node {
+    let mut node = Node::new_node(
+        std::ffi::OsStr::new(name),
+        NodeType::Dir,
+        Metadata::default(),
+    );
+    node.subtree = Some(sub);
+    node
+}
+
+/// Chaos with nested crafted subtrees: depth-3 planting (random inner tree,
+/// mid tree referencing it via a dir node, outer referencing the mid)
+/// exercises recursive descent and the streamer's multi-tree walk.
+#[test]
+#[allow(clippy::print_stdout)]
+fn probe_chaos_nested_no_panic() {
+    let mut lcg = Lcg(0x4E_53_7E_4D_12_34_56_78);
+    let mut panics: Vec<(u64, String)> = Vec::new();
+
+    for case in 0..12 {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_nested_case(&mut lcg, case)
+        }));
+        match result {
+            Ok(Ok(summary)) => println!("nested case {case}: {summary}"),
+            Ok(Err(err)) => println!("nested case {case}: SETUP/OP ERR {err}"),
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "<non-string payload>".to_string());
+                panics.push((case, msg));
+            }
+        }
+    }
+
+    assert!(
+        panics.is_empty(),
+        "panic(s) in nested chaos probe: {panics:#?}"
+    );
+}
+
+fn run_nested_case(lcg: &mut Lcg, _case: u64) -> Result<String> {
+    let dir = tempdir()?;
+    let cache = dir.path().join("cache");
+    let backends = RepositoryBackends::new(Arc::new(MemBackend::default()), None);
+    let options = RepositoryOptions::default().cache_dir(cache);
+    let creds = Credentials::password("nested-chaos");
+    let src = tempdir()?;
+    fs::write(src.path().join("file.txt"), b"hello probe\n")?;
+
+    let repo = Repository::new(&options, &backends)?
+        .init(&creds, &KeyOptions::default(), &ConfigOptions::default())?
+        .to_indexed_ids()?;
+    let paths = PathList::from_iter(Some(src.path().to_path_buf())).sanitize()?;
+    let snap0 = repo.backup(
+        &BackupOptions::default().as_path(PathBuf::from("root")),
+        &paths,
+        SnapshotOptions::default().to_snapshot()?,
+    )?;
+    let root_tree = snap0.tree;
+    let repo = repo.to_indexed()?;
+
+    // depth-3 planting
+    let inner = plant_random(lcg, &repo, root_tree, Vec::new())?;
+    let mid = plant_random(lcg, &repo, root_tree, vec![dir_with_subtree("mid", inner)])?;
+    let outer = plant_random(lcg, &repo, root_tree, vec![dir_with_subtree("outer", mid)])?;
+
+    let be = repo.dbe();
+    let mut snap = snap0.clone();
+    snap.tree = outer;
+    snap.original = Some(snap0.id);
+    let crafted_snap = be.save_file(&snap)?;
+
+    let repo = Repository::new(&options, &backends)?
+        .open(&creds)?
+        .to_indexed()?;
+    let snap_expr = format!("{crafted_snap}:");
+
+    let check_error_count = repo.check(CheckOptions::default())?.0.len();
+
+    let ls_out: Result<usize, String> = match repo.node_from_snapshot_path(&snap_expr, |_| true) {
+        Ok(node) => repo
+            .ls(&node, &TreeStreamerOptions::default())
+            .map(Iterator::count)
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+
+    let restore_out: Result<(), String> = (|| {
+        let dest_dir = tempdir().map_err(|e| e.to_string())?;
+        let node = repo
+            .node_from_snapshot_path(&snap_expr, |_| true)
+            .map_err(|e| e.to_string())?;
+        let dest = LocalDestination::new(dest_dir.path().to_str().expect("utf-8"), true, false)
+            .map_err(|e| e.to_string())?;
+        let opts = RestoreOptions::default();
+        let ls = repo
+            .ls(&node, &TreeStreamerOptions::default())
+            .map_err(|e| e.to_string())?;
+        let plan = repo
+            .prepare_restore(&opts, ls.clone(), &dest, false)
+            .map_err(|e| e.to_string())?;
+        repo.restore(plan, &opts, ls, &dest)
+            .map_err(|e| e.to_string())
+    })();
+
+    let repair_out = repo
+        .repair_snapshots(
+            &RepairSnapshotsOptions::default().delete(false),
+            repo.get_all_snapshots()?,
+            false,
+        )
+        .map_err(|e| e.to_string());
+
+    let short = |r: &Result<(), String>| match r {
+        Ok(()) => "ok".to_string(),
+        Err(e) => format!("err({:.70})", e.replace('\n', " ")),
+    };
+    Ok(format!(
+        "check_errors={check_error_count} ls={} restore={} repair={}",
+        ls_out.map_or_else(
+            |e| format!("err({:.50})", e.replace('\n', " ")),
+            |n| format!("{n} entries")
+        ),
+        short(&restore_out),
+        short(&repair_out),
+    ))
+}
