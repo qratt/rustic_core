@@ -92,8 +92,14 @@ pub(crate) fn repair_index<S: Open>(
             if mark_of != IndexMarkType::None && *mark == IndexMarkType::None {
                 *mark = mark_of;
             }
-            if pk.time.is_some() {
-                _ = times.entry(pk.id).or_insert(pk.time.unwrap());
+            if let Some(t) = pk.time {
+                if mark_of != IndexMarkType::None {
+                    // check reads the marked list for the grace timestamp;
+                    // if the two entries disagree, the marked time wins
+                    times.insert(pk.id, t);
+                } else {
+                    _ = times.entry(pk.id).or_insert(t);
+                }
             }
         }
         let (new_index, changed) = checker.check_pack(index, opts.read_all);
