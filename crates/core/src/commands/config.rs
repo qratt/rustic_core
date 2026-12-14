@@ -290,6 +290,17 @@ impl ConfigOptions {
                 .as_u64()
                 .try_into()
                 .map_err(|err| construct_size_too_large_error(err, size))?;
+
+            if chunk_size == 0 {
+                // 0 chunks everything into nothing: with the fixed-size
+                // chunker every file would be stored with empty content
+                // (silent data loss at rc=0), and the rabin chunker's
+                // power-of-2 check underflows on `0 - 1` in debug builds.
+                return Err(RusticError::new(
+                    ErrorKind::InvalidInput,
+                    format!("chunk size must be greater than 0, got `{size}`"),
+                ));
+            }
             config.chunk_size = Some(chunk_size);
         }
 
