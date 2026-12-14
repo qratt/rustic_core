@@ -124,6 +124,10 @@ impl<I: ReadGlobalIndex> Visitor for RepairState<'_, I> {
                     node.name += &self.opts.suffix;
                 } else if new_size != node.meta.size {
                     info!("file {}: corrected file size", node.name);
+                    // the node changed: without this flag `modify_tree` would not
+                    // re-save the tree and the correction would be silently dropped
+                    // (rustic_core#700)
+                    file_changed = true;
                 }
                 node.content = Some(new_content);
                 node.meta.size = new_size;
@@ -238,10 +242,53 @@ pub(crate) fn repair_snapshots<S: IndexedFull>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::{
-        GlobalIndex,
-        binarysorted::{IndexCollector, IndexType},
+    use crate::{
+        blob::{BlobId, BlobLocation, BlobType, DataId},
+        index::{
+            GlobalIndex, IndexEntry, ReadGlobalIndex, ReadIndex,
+            binarysorted::{IndexCollector, IndexType},
+        },
+        repofile::{Metadata, PackId},
     };
+    use std::{collections::HashMap, num::NonZeroU32};
+
+    /// Minimal in-memory index serving one data blob length per id.
+    #[derive(Clone, Default)]
+    struct MockIndex {
+        data: HashMap<BlobId, u32>,
+    }
+
+    impl ReadIndex for MockIndex {
+        fn get_id(&self, tpe: BlobType, id: &BlobId) -> Option<IndexEntry> {
+            if tpe != BlobType::Data {
+                return None;
+            }
+            let length = *self.data.get(id)?;
+            Some(IndexEntry {
+                blob_type: BlobType::Data,
+                pack: PackId::default(),
+                location: BlobLocation {
+                    offset: 0,
+                    length: length.saturating_add(32),
+                    uncompressed_length: NonZeroU32::new(length),
+                },
+            })
+        }
+
+        fn total_size(&self, tpe: BlobType) -> u64 {
+            if tpe == BlobType::Data {
+                u64::from(self.data.values().sum::<u32>())
+            } else {
+                0
+            }
+        }
+
+        fn has(&self, tpe: BlobType, id: &BlobId) -> bool {
+            self.get_id(tpe, id).is_some()
+        }
+    }
+
+    impl ReadGlobalIndex for MockIndex {}
 
     #[test]
     fn test_process_node_file_without_content_does_not_panic() {
@@ -263,6 +310,74 @@ mod tests {
                 assert_eq!(repaired_node.name, "corrupt_file.repaired");
                 assert_eq!(repaired_node.content, Some(Vec::new()));
                 assert_eq!(repaired_node.meta.size, 0);
+            }
+            _ => panic!("expected NodeAction::Node"),
+        }
+    }
+
+    /// Regression for `rustic_core#700`: a corrected file size must be reported
+    /// as a node change. `modify_tree` only re-saves the tree when a node
+    /// reports a change, so returning `false` here silently drops the
+    /// correction (rc=0, info log claims "corrected file size", repository
+    /// keeps the wrong size) unless an unrelated sibling node changed.
+    #[test]
+    fn test_process_node_size_correction_marks_changed() {
+        let opts = RepairSnapshotsOptions::default();
+        let mut index = MockIndex::default();
+        let data_id = DataId::default();
+        let _ = index.data.insert(BlobId::from(data_id), 1000);
+        let mut state = RepairState::new(&opts, &index);
+
+        // all blobs present, but stored size != sum of blob lengths
+        let node = Node {
+            name: "sized".to_string(),
+            node_type: NodeType::File,
+            content: Some(vec![data_id]),
+            meta: Metadata {
+                size: 1001,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        match state.process_node(&PathBuf::new(), node, TreeId::default()) {
+            NodeAction::Node(repaired_node, changed) => {
+                assert!(
+                    changed,
+                    "size correction must mark the node as changed (rustic_core#700)"
+                );
+                assert_eq!(repaired_node.meta.size, 1000);
+                assert_eq!(repaired_node.name, "sized"); // no .repaired suffix
+            }
+            _ => panic!("expected NodeAction::Node"),
+        }
+    }
+
+    /// A node whose stored size already matches the blob lengths is untouched.
+    #[test]
+    fn test_process_node_consistent_size_not_changed() {
+        let opts = RepairSnapshotsOptions::default();
+        let mut index = MockIndex::default();
+        let data_id = DataId::default();
+        let _ = index.data.insert(BlobId::from(data_id), 1000);
+        let mut state = RepairState::new(&opts, &index);
+
+        let node = Node {
+            name: "sized".to_string(),
+            node_type: NodeType::File,
+            content: Some(vec![data_id]),
+            meta: Metadata {
+                size: 1000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        match state.process_node(&PathBuf::new(), node, TreeId::default()) {
+            NodeAction::Node(repaired_node, changed) => {
+                assert!(!changed);
+                assert_eq!(repaired_node.meta.size, 1000);
+                assert_eq!(repaired_node.name, "sized");
             }
             _ => panic!("expected NodeAction::Node"),
         }

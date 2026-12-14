@@ -35,6 +35,8 @@ mod integration {
     mod ls;
     mod prune;
     mod repair_snapshots;
+    #[cfg(target_os = "linux")]
+    mod repair_snapshots_size;
     mod restore;
     mod rewrite;
     mod snapshots;
