@@ -196,11 +196,32 @@ impl Vfs {
     ///
     /// # Panics
     ///
-    /// * If the node is not a directory
+    /// * If the node is not a directory, or carries no subtree (a damaged or
+    ///   crafted tree). Use [`Vfs::try_from_dir_node`] to reject such nodes
+    ///   with an error instead.
     #[must_use]
     pub fn from_dir_node(node: &Node) -> Self {
-        let tree = VfsTree::RusticTree(node.subtree.unwrap(), None);
-        Self { tree }
+        Self::try_from_dir_node(node).expect("node is a directory with a subtree")
+    }
+
+    /// Fallible [`Vfs::from_dir_node`]: repository-supplied nodes (mount,
+    /// `WebDAV`) must not panic on a directory node without a subtree.
+    ///
+    /// # Errors
+    ///
+    /// * If the node carries no subtree (damaged or crafted tree)
+    pub fn try_from_dir_node(node: &Node) -> RusticResult<Self> {
+        let tree = VfsTree::RusticTree(
+            node.subtree.ok_or_else(|| {
+                RusticError::new(
+                    ErrorKind::Internal,
+                    "Directory node without subtree: the tree is damaged or crafted.",
+                )
+                .attach_context("node_name", node.name.clone())
+            })?,
+            None,
+        );
+        Ok(Self { tree })
     }
 
     /// Create a new [`Vfs`] from a list of snapshots.
@@ -629,5 +650,45 @@ mod tests {
         assert_eq!(offsets.compute_start(5), (0, 5));
         assert_eq!(offsets.compute_start(20), (1, 5));
         assert_eq!(offsets.compute_start(42), (1, 27));
+    }
+}
+
+#[cfg(test)]
+mod vfs_dir_node_tests {
+    use crate::{
+        backend::node::Metadata,
+        repofile::{Node, NodeType},
+        vfs::Vfs,
+    };
+
+    /// A directory node without a subtree (damaged/crafted tree) must be
+    /// rejected with an error, not panic: mount and `WebDAV` feed
+    /// repository-supplied nodes into `Vfs`.
+    #[test]
+    fn test_try_from_dir_node_rejects_missing_subtree() {
+        let node = Node {
+            name: "d".to_string(),
+            node_type: NodeType::Dir,
+            meta: Metadata::default(),
+            content: None,
+            subtree: None,
+        };
+        let err = Vfs::try_from_dir_node(&node).unwrap_err();
+        assert!(
+            err.to_string().contains("without subtree"),
+            "unexpected: {err}"
+        );
+    }
+
+    #[test]
+    fn test_try_from_dir_node_accepts_subtree() {
+        let node = Node {
+            name: "d".to_string(),
+            node_type: NodeType::Dir,
+            meta: Metadata::default(),
+            content: None,
+            subtree: Some(crate::blob::tree::TreeId::default()),
+        };
+        assert!(Vfs::try_from_dir_node(&node).is_ok());
     }
 }
