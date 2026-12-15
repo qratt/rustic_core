@@ -322,6 +322,12 @@ impl Display for RusticError {
 
 // Accessors for anything we do want to expose publicly.
 impl RusticError {
+    /// The kind of this error.
+    #[must_use]
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
     /// Creates a new error with the given kind and guidance.
     pub fn new(kind: ErrorKind, guidance: impl Into<EcoString>) -> Box<Self> {
         Box::new(Self {
@@ -565,5 +571,16 @@ impl RusticError {
             backtrace: Some(value.into()),
             ..self
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kind_accessor_returns_error_kind() {
+        let err = RusticError::new(ErrorKind::InvalidInput, "x");
+        assert!(matches!(err.kind(), ErrorKind::InvalidInput));
     }
 }
