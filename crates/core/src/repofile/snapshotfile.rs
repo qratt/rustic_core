@@ -1061,7 +1061,14 @@ pub struct StringList(pub(crate) BTreeSet<String>);
 impl FromStr for StringList {
     type Err = SnapshotFileErrorKind;
     fn from_str(s: &str) -> SnapshotFileResult<Self> {
-        Ok(Self(s.split(',').map(ToString::to_string).collect()))
+        let tags: Vec<String> = s.split(',').map(ToString::to_string).collect();
+        // empty or whitespace-only tags are metadata garbage and make tag
+        // filters ambiguous; reject them loudly at the single parse choke
+        // point (tag add/set/remove, backup --tags, forget filters)
+        if tags.iter().any(|t| t.trim().is_empty()) {
+            return Err(SnapshotFileErrorKind::ValueNotAllowed(s.to_string()));
+        }
+        Ok(Self(tags.into_iter().collect()))
     }
 }
 
@@ -1362,6 +1369,28 @@ mod tests {
         assert!(snap.add_tags(vec![tags]));
         let expected = StringList::from_str("abc,def")?;
         assert_eq!(snap.tags, expected);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case("")]
+    #[case(" ")]
+    #[case("a,,b")]
+    #[case("a, ,b")]
+    #[case("a,")]
+    fn test_string_list_rejects_empty_tags(#[case] tag: &str) {
+        assert!(matches!(
+            StringList::from_str(tag),
+            Err(SnapshotFileErrorKind::ValueNotAllowed(_))
+        ));
+    }
+
+    #[test]
+    fn test_string_list_keeps_padded_tags() -> Result<()> {
+        // whitespace inside a tag is preserved; only empty/whitespace-only
+        // components are rejected
+        let tags = StringList::from_str(" abc ,def ")?;
+        assert!(tags.contains(" abc ") && tags.contains("def "));
         Ok(())
     }
 
