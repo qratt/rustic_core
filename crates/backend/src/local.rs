@@ -222,24 +222,37 @@ impl ReadBackend for LocalBackend {
             });
         }
 
-        let walker = WalkDir::new(self.path.join(tpe.dirname()))
-            .into_iter()
-            .inspect(|r| {
-                if let Err(err) = r {
-                    error!("Error while listing files: {err:?}");
+        let mut files = Vec::new();
+        for entry in WalkDir::new(self.path.join(tpe.dirname())) {
+            let entry = match entry {
+                Ok(entry) => entry,
+                // a missing directory is an empty listing (fresh repository);
+                // any other listing failure is a real error, not an empty list
+                Err(err)
+                    if err
+                        .io_error()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    break;
                 }
-            })
-            .filter_map(|r| {
-                let entry = r
-                    .inspect_err(|err| error!("error listing {tpe}: {err}"))
-                    .ok()?;
-                if !entry.file_type().is_file() {
-                    return None;
+                Err(err) => {
+                    return Err(RusticError::with_source(
+                        ErrorKind::Backend,
+                        "Listing failed for `{tpe}`",
+                        err,
+                    )
+                    .attach_context("tpe", tpe.to_string()));
                 }
-                let name = entry.file_name().to_string_lossy();
-                Id::parse_some(&name, tpe)
-            });
-        Ok(walker.collect())
+            };
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy();
+            if let Some(item) = Id::parse_some(&name, tpe) {
+                files.push(item);
+            }
+        }
+        Ok(files)
     }
 
     /// Lists all files with their size of the given type.
@@ -283,21 +296,40 @@ impl ReadBackend for LocalBackend {
             return Ok(Vec::new());
         }
 
-        let walker = WalkDir::new(path).into_iter().filter_map(|r| {
-            let entry = r
-                .inspect_err(|err| error!("error listing {tpe}: {err}"))
-                .ok()?;
+        let mut files = Vec::new();
+        for entry in WalkDir::new(path) {
+            let entry = match entry {
+                Ok(entry) => entry,
+                // a missing directory is an empty listing (fresh repository);
+                // any other listing failure is a real error, not an empty list
+                Err(err)
+                    if err
+                        .io_error()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    break;
+                }
+                Err(err) => {
+                    return Err(RusticError::with_source(
+                        ErrorKind::Backend,
+                        "Listing failed for `{tpe}`",
+                        err,
+                    )
+                    .attach_context("tpe", tpe.to_string()));
+                }
+            };
             if !entry.file_type().is_file() {
-                return None;
+                continue;
             }
             let name = entry.file_name().to_string_lossy();
-            let id = Id::parse_some(&name, tpe)?;
-            let length = length(entry.metadata(), &name, tpe)?;
-
-            Some((id, length))
-        });
-
-        Ok(walker.collect())
+            if let Some(id) = Id::parse_some(&name, tpe) {
+                let Some(length) = length(entry.metadata(), &name, tpe) else {
+                    continue;
+                };
+                files.push((id, length));
+            }
+        }
+        Ok(files)
     }
 
     /// Reads full data of the given file.

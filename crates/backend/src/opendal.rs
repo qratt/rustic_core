@@ -351,18 +351,21 @@ impl ReadBackend for OpenDALBackend {
                 RusticError::with_source(ErrorKind::Backend, "Listing failed for `{type}`", err)
                     .attach_context("type", tpe.to_string())
             })?;
-        Ok(lister
-            .filter_map(|r| {
-                let entry = r
-                    .inspect_err(|err| error!("error listing {tpe}: {err}"))
-                    .ok()?;
-                let metadata = entry.metadata();
-                if !metadata.is_file() {
-                    return None;
-                }
-                Id::parse_some(entry.name(), tpe)
-            })
-            .collect())
+        let mut files = Vec::new();
+        for entry in lister {
+            let entry = entry.map_err(|err| {
+                RusticError::with_source(ErrorKind::Backend, "Listing failed for `{type}`", err)
+                    .attach_context("type", tpe.to_string())
+            })?;
+            let metadata = entry.metadata();
+            if !metadata.is_file() {
+                continue;
+            }
+            if let Some(item) = Id::parse_some(entry.name(), tpe) {
+                files.push(item);
+            }
+        }
+        Ok(files)
     }
 
     /// Lists all files with their size of the given type.
