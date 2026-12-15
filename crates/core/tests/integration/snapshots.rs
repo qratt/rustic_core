@@ -82,6 +82,30 @@ fn test_get_snapshot_wrong_id(
 }
 
 #[rstest]
+fn test_get_snapshot_missing_id(
+    repo_and_snapshots: &(Repository<IndexedIdsStatus>, Vec<SnapshotFile>),
+) {
+    let (repo, snapshots) = repo_and_snapshots;
+    // A well-formed id that no longer exists (e.g. forgotten + pruned) must
+    // fail with the clear id error, not a generic backend read failure
+    // (exp203).
+    let missing = format!("{:0>64}", "dead");
+    assert!(
+        !snapshots
+            .iter()
+            .any(|s| s.id.to_hex().to_string() == missing)
+    );
+    let res = repo.get_snapshots_from_strs(std::slice::from_ref(&missing), |_| true);
+    assert!(res.is_err());
+    let err = res.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains(&format!("No suitable id found for `{missing}`.")),
+        "Err is: {err}"
+    );
+}
+
+#[rstest]
 fn test_get_snapshot_latest_id(
     repo_and_snapshots: &(Repository<IndexedIdsStatus>, Vec<SnapshotFile>),
 ) -> Result<()> {

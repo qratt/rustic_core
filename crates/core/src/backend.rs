@@ -23,7 +23,7 @@ use serde_derive::{Deserialize, Serialize};
 
 use crate::{
     backend::node::{Metadata, Node, NodeType},
-    error::RusticResult,
+    error::{ErrorKind, RusticError, RusticResult},
     id::Id,
 };
 
@@ -261,12 +261,33 @@ pub trait FindInBackend: ReadBackend {
     /// * If no id could be found.
     /// * If the id is not unique.
     fn find_ids<T: AsRef<str>>(&self, tpe: FileType, ids: &[T]) -> RusticResult<Vec<Id>> {
-        ids.iter()
+        match ids
+            .iter()
             .map(|id| id.as_ref().parse())
             .collect::<RusticResult<Vec<_>>>()
-            .or_else(|err|{
-                trace!("no valid IDs given: {err}, searching for ID starting with given strings instead");
-                self.find_starts_with(tpe, ids)})
+        {
+            Ok(parsed) if !parsed.is_empty() => {
+                // exact ids: verify existence - the doc promises an error when
+                // no id could be found; without this check a well-formed but
+                // missing id reached fill_missing and surfaced a generic read
+                // failure (exp203/exp206)
+                let existing = self.list(tpe)?;
+                for id in &parsed {
+                    if !existing.contains(id) {
+                        return Err(RusticError::new(
+                            ErrorKind::Backend,
+                            "No suitable id found for `{id}`.",
+                        )
+                        .attach_context("id", id.to_hex().to_string()));
+                    }
+                }
+                Ok(parsed)
+            }
+            _ => {
+                trace!("no valid IDs given, searching for ID starting with given strings instead");
+                self.find_starts_with(tpe, ids)
+            }
+        }
     }
 }
 
