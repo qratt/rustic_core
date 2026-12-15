@@ -195,10 +195,11 @@ impl Tree {
                 .attach_context("path", path.display().to_string())
                 .ask_report()
             })? {
+                // A path component that is not a directory is user input
+                // (wrong path), not an internal bug: no ask_report banner.
                 let id = node.subtree.ok_or_else(|| {
-                    RusticError::new(ErrorKind::Internal, "Node `{node}` is not a directory.")
+                    RusticError::new(ErrorKind::InvalidInput, "Node `{node}` is not a directory.")
                         .attach_context("node", p.to_string_lossy())
-                        .ask_report()
                 })?;
                 let tree = Self::from_backend(be, index, id)?;
                 node = tree
@@ -206,9 +207,13 @@ impl Tree {
                     .into_iter()
                     .find(|node| node.name() == p)
                     .ok_or_else(|| {
-                        RusticError::new(ErrorKind::Internal, "Node `{node}` not found in tree.")
-                            .attach_context("node", p.to_string_lossy())
-                            .ask_report()
+                        // A missing path component is user input (typo, stale
+                        // path), not an internal bug: no ask_report banner.
+                        RusticError::new(
+                            ErrorKind::InvalidInput,
+                            "Node `{node}` not found in tree.",
+                        )
+                        .attach_context("node", p.to_string_lossy())
                     })?;
             }
         }
