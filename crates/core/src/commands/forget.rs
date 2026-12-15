@@ -63,9 +63,46 @@ impl ForgetGroups {
             .groups
             .into_iter()
             .map(|group| -> RusticResult<_> {
+                let mut items = keep.apply(group.items, now)?;
+                // the floor never overrides an explicit "keep none" nor a
+                // policy set without duration options (explicit zeros / tags)
+                let duration_policy = keep.keep_minutely.is_some()
+                    || keep.keep_hourly.is_some()
+                    || keep.keep_daily.is_some()
+                    || keep.keep_weekly.is_some()
+                    || keep.keep_monthly.is_some()
+                    || keep.keep_quarter_yearly.is_some()
+                    || keep.keep_half_yearly.is_some()
+                    || keep.keep_yearly.is_some()
+                    || keep.keep_within.is_some()
+                    || keep.keep_within_minutely.is_some()
+                    || keep.keep_within_hourly.is_some()
+                    || keep.keep_within_daily.is_some()
+                    || keep.keep_within_weekly.is_some()
+                    || keep.keep_within_monthly.is_some()
+                    || keep.keep_within_quarter_yearly.is_some()
+                    || keep.keep_within_half_yearly.is_some()
+                    || keep.keep_within_yearly.is_some();
+                if !items.is_empty()
+                    && !keep.keep_none
+                    && duration_policy
+                    && items.iter().all(|item| !item.keep)
+                {
+                    // restic parity (cmd_forget.go: "If there are not enough
+                    // snapshots to keep one for each duration related option,
+                    // the oldest snapshot in the group is kept additionally"):
+                    // when no policy keeps anything, keep the group's oldest.
+                    if let Some(oldest) = items
+                        .iter_mut()
+                        .min_by(|a, b| a.snapshot.time.cmp(&b.snapshot.time))
+                    {
+                        oldest.keep = true;
+                        oldest.reasons.push("oldest".to_string());
+                    }
+                }
                 Ok(Group {
                     group_key: group.group_key,
-                    items: keep.apply(group.items, now)?,
+                    items,
                 })
             })
             .collect::<RusticResult<_>>()?;
@@ -953,5 +990,121 @@ mod tests {
             assert_ron_snapshot!(options, result);
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod oldest_floor_tests {
+    use super::*;
+    use crate::SnapshotGroupCriterion;
+    use jiff::{Span, civil::DateTime, tz::TimeZone};
+    use std::str::FromStr;
+
+    fn ts(t: &str) -> ZonedDateTime {
+        DateTime::from_str(t)
+            .unwrap()
+            .to_zoned_datetime(TimeZone::UTC)
+            .unwrap()
+    }
+
+    #[test]
+    fn forget_keeps_oldest_when_no_policy_keeps_anything() {
+        let now = ts("2026-09-25 18:00:00");
+        let snaps = vec![
+            SnapshotFile::from_options(
+                &crate::SnapshotOptions::default().time(ts("2026-09-01 00:00:00")),
+            )
+            .unwrap(),
+            SnapshotFile::from_options(
+                &crate::SnapshotOptions::default().time(ts("2026-01-01 00:00:00")),
+            )
+            .unwrap(),
+        ];
+        let grouped = Grouped {
+            criterion: SnapshotGroupCriterion {
+                hostname: true,
+                label: true,
+                paths: true,
+                tags: false,
+            },
+            groups: vec![Group::default_group(snaps)],
+        };
+        let fg = ForgetGroups::from_grouped_snapshots_with_retention(
+            grouped,
+            &KeepOptions::default().keep_last(0).keep_daily(0),
+            &now,
+        )
+        .unwrap();
+        let kept: Vec<&ForgetSnapshot> = fg.0[0].items.iter().filter(|i| i.keep).collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].snapshot.time, ts("2026-01-01 00:00:00"));
+        assert!(kept[0].reasons.contains(&"oldest".to_string()));
+    }
+
+    #[test]
+    fn forget_floor_does_not_fire_when_within_keeps_the_latest() {
+        let now = ts("2026-09-25 18:00:00");
+        let snaps = vec![
+            SnapshotFile::from_options(
+                &crate::SnapshotOptions::default().time(ts("2025-01-01 00:00:00")),
+            )
+            .unwrap(),
+            SnapshotFile::from_options(
+                &crate::SnapshotOptions::default().time(ts("2025-02-01 00:00:00")),
+            )
+            .unwrap(),
+        ];
+        let grouped = Grouped {
+            criterion: SnapshotGroupCriterion {
+                hostname: true,
+                label: true,
+                paths: true,
+                tags: false,
+            },
+            groups: vec![Group::default_group(snaps)],
+        };
+        // keep-within is relative to the LATEST snapshot, so the latest is
+        // always kept: retention is non-empty and the floor must not fire
+        let fg = ForgetGroups::from_grouped_snapshots_with_retention(
+            grouped,
+            &KeepOptions::default().keep_within_daily(Span::new().try_days(1).unwrap()),
+            &now,
+        )
+        .unwrap();
+        let kept: Vec<&ForgetSnapshot> = fg.0[0].items.iter().filter(|i| i.keep).collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].snapshot.time, ts("2025-02-01 00:00:00"));
+        assert!(!kept[0].reasons.contains(&"oldest".to_string()));
+    }
+
+    #[test]
+    fn forget_floor_does_not_override_keep_none() {
+        let now = ts("2026-09-25 18:00:00");
+        let snaps = vec![
+            SnapshotFile::from_options(
+                &crate::SnapshotOptions::default().time(ts("2026-09-01 00:00:00")),
+            )
+            .unwrap(),
+            SnapshotFile::from_options(
+                &crate::SnapshotOptions::default().time(ts("2026-01-01 00:00:00")),
+            )
+            .unwrap(),
+        ];
+        let grouped = Grouped {
+            criterion: SnapshotGroupCriterion {
+                hostname: true,
+                label: true,
+                paths: true,
+                tags: false,
+            },
+            groups: vec![Group::default_group(snaps)],
+        };
+        let fg = ForgetGroups::from_grouped_snapshots_with_retention(
+            grouped,
+            &KeepOptions::default().keep_none(true).keep_daily(0),
+            &now,
+        )
+        .unwrap();
+        assert!(fg.0[0].items.iter().all(|i| !i.keep));
     }
 }
