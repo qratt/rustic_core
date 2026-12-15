@@ -188,12 +188,11 @@ impl Tree {
         for p in path.components() {
             if let Some(p) = comp_to_osstr(p).map_err(|err| {
                 RusticError::with_source(
-                    ErrorKind::Internal,
+                    ErrorKind::InvalidInput,
                     "Failed to convert Path component `{path}` to OsString.",
                     err,
                 )
                 .attach_context("path", path.display().to_string())
-                .ask_report()
             })? {
                 // A path component that is not a directory is user input
                 // (wrong path), not an internal bug: no ask_report banner.
@@ -284,12 +283,11 @@ impl Tree {
             .collect::<TreeResult<_>>()
             .map_err(|err| {
                 RusticError::with_source(
-                    ErrorKind::Internal,
+                    ErrorKind::InvalidInput,
                     "Failed to convert Path component `{path}` to OsString.",
                     err,
                 )
                 .attach_context("path", path.display().to_string())
-                .ask_report()
             })?;
 
         // caching all results

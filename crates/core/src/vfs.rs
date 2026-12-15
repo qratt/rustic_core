@@ -373,7 +373,6 @@ impl Vfs {
                 err,
             )
             .attach_context("path", path.display().to_string())
-            .ask_report()
         })? {
             VfsPath::RusticPath(tree_id, path, time) => {
                 let mut node = repo.node_from_path(*tree_id, &path)?;
@@ -433,7 +432,6 @@ impl Vfs {
                 err,
             )
             .attach_context("path", path.display().to_string())
-            .ask_report()
         })? {
             VfsPath::RusticPath(tree_id, path, _) => {
                 let node = repo.node_from_path(*tree_id, &path)?;
