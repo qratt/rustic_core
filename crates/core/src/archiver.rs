@@ -195,10 +195,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
                 |item| match self.parent.process(&self.be, self.index, item) {
                     Ok(item) => Some(item),
                     Err(err) => {
-                        warn!(
-                            "ignoring error reading parent snapshot: {}",
-                            err.display_log()
-                        );
+                        warn!("ignoring error reading parent snapshot: {err}");
                         None
                     }
                 },
