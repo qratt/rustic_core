@@ -6,7 +6,7 @@ use insta::Settings;
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
-use rustic_core::{BackupOptions, repofile::SnapshotFile, vfs::Vfs};
+use rustic_core::{BackupOptions, RusticError, repofile::SnapshotFile, vfs::Vfs};
 
 use super::{
     RepoOpen, TestSource, assert_with_win, insta_node_redaction, set_up_repo, tar_gz_testdata,
@@ -122,6 +122,46 @@ fn test_vfs_snapshot_time(
 
     let root = vfs.node_from_path(&repo, &PathBuf::new())?;
     assert_eq!(root.meta.mtime, None);
+    Ok(())
+}
 
+fn chain_has_user_input_error(err: &RusticError) -> bool {
+    let mut cur: Option<&dyn std::error::Error> = Some(err);
+    let mut found = false;
+    let mut banner = true;
+    while let Some(e) = cur {
+        if let Some(re) = e.downcast_ref::<RusticError>() {
+            let msg = format!("{re}");
+            if msg.contains("invalid user input") {
+                found = true;
+            }
+            if msg.contains("report it") {
+                banner = false;
+            }
+        }
+        cur = e.source();
+    }
+    found && banner
+}
+
+#[rstest]
+fn vfs_get_path_user_errors_are_not_internal_bug_reports(
+    tar_gz_testdata: Result<TestSource>,
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    let (source, repo) = (tar_gz_testdata?, set_up_repo?.to_indexed_ids()?);
+    let paths = &source.path_list();
+    let opts = BackupOptions::default().as_path(PathBuf::from_str("test")?);
+    let snapshot = repo.backup(&opts, paths, SnapshotFile::default())?;
+    let repo = repo.to_indexed()?;
+    let node = repo.node_from_snapshot_and_path(&snapshot, "")?;
+    let vfs = Vfs::from_dir_node(&node);
+
+    let missing: PathBuf = ["test", "definitely-missing"].iter().collect();
+    let err = vfs.node_from_path(&repo, &missing).unwrap_err();
+    assert!(chain_has_user_input_error(&err), "{err}");
+
+    let err = vfs.dir_entries_from_path(&repo, &missing).unwrap_err();
+    assert!(chain_has_user_input_error(&err), "{err}");
     Ok(())
 }
