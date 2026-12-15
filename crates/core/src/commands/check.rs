@@ -91,7 +91,7 @@ impl ReadSubsetOption {
             packs.shuffle(rng);
             packs.retain(|p| {
                 let p_size = u64::from(p.pack_size());
-                if size > p_size {
+                if size >= p_size {
                     size = size.saturating_sub(p_size);
                     true
                 } else {
@@ -1081,6 +1081,20 @@ mod tests {
 
         let ids: Vec<_> = packs.iter().map(|pack| (pack.id, pack.size)).collect();
         assert_ron_snapshot!(s, ids);
+    }
+
+    /// A 100% subset must cover every pack: the retain condition is
+    /// inclusive so the pack that exactly completes the budget is kept
+    /// (strict `>` silently skipped one pack per run before).
+    #[rstest]
+    fn test_read_subset_100_covers_all(mut rng: StdRng) {
+        let size =
+            |packs: &[IndexPack]| -> u64 { packs.iter().map(|p| u64::from(p.pack_size())).sum() };
+        let test_packs = test_packs(&mut rng);
+        let total_size = size(&test_packs);
+        let subset: ReadSubsetOption = "100%".parse().unwrap();
+        let packs = subset.apply_with_rng(test_packs, &mut rng);
+        assert_eq!(size(&packs), total_size);
     }
 
     #[rstest]
