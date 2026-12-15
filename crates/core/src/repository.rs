@@ -15,7 +15,7 @@ use std::{
 use bytes::Bytes;
 use derive_setters::Setters;
 use jiff::SignedDuration;
-use log::info;
+use log::{info, warn};
 use serde_with::{DisplayFromStr, serde_as};
 
 use crate::{
@@ -550,7 +550,11 @@ impl<S> Repository<S> {
         }
 
         let cache = (!self.opts.no_cache)
-            .then(|| Cache::new(config.id, self.opts.cache_dir.clone()).ok())
+            .then(|| {
+                Cache::new(config.id, self.opts.cache_dir.clone())
+                    .inspect_err(|err| warn!("cache disabled: {err}"))
+                    .ok()
+            })
             .flatten();
 
         if let Some(cache) = &cache {
