@@ -140,3 +140,40 @@ pub fn get_user_by_uid(uid: u32) -> Option<String> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Character devices must carry both go type bits, as golang's mode
+    /// conversion does (`os.ModeCharDevice` implies `os.ModeDevice`) and as
+    /// [`map_mode_from_go`] expects to distinguish them from block devices.
+    /// Regression for `rustic_core#699`: the `S_IFCHR` arm combined two
+    /// disjoint bits with `&` (always 0), so backed-up char devices were
+    /// stored with no type bits at all.
+    #[test]
+    fn test_map_mode_to_go_chardev_sets_both_device_bits() {
+        let go_mode = map_mode_to_go(S_IFCHR | 0o666);
+        assert_eq!(
+            go_mode & (GO_MODE_CHARDEV | GO_MODE_DEVICE),
+            GO_MODE_CHARDEV | GO_MODE_DEVICE
+        );
+        assert_eq!(go_mode & MODE_PERM, 0o666);
+    }
+
+    /// POSIX mode -> go mode -> POSIX mode must round-trip for every file
+    /// type and the special bits.
+    #[test]
+    fn test_mode_roundtrip() {
+        for fmt in [
+            S_IFSOCK, S_IFLNK, S_IFBLK, S_IFDIR, S_IFCHR, S_IFIFO, S_IFREG,
+        ] {
+            let posix = fmt | 0o751 | S_ISUID | S_ISGID | S_ISVTX;
+            assert_eq!(
+                map_mode_from_go(map_mode_to_go(posix)),
+                posix,
+                "roundtrip failed for format {fmt:o}"
+            );
+        }
+    }
+}
