@@ -1,4 +1,4 @@
-use std::{collections::HashSet, fs, path::PathBuf, str::FromStr};
+use std::{collections::HashSet, fs, path::PathBuf, str::FromStr, sync::Arc};
 
 use anyhow::Result;
 use bytesize::ByteSize;
@@ -7,9 +7,11 @@ use rstest::rstest;
 use tempfile::tempdir;
 
 use rustic_core::{
-    BackupOptions, CheckOptions, ConfigOptions, PathList,
+    BackupOptions, CheckOptions, ConfigOptions, Credentials, KeyOptions, PathList, Repository,
+    RepositoryBackends, RepositoryOptions,
     repofile::{Chunker, SnapshotFile},
 };
+use rustic_testing::backend::in_memory_backend::InMemoryBackend;
 
 use super::{RepoOpen, TestSource, insta_snapshotfile_redaction, set_up_repo, tar_gz_testdata};
 
@@ -108,5 +110,31 @@ fn test_chunk_size_zero_is_rejected(set_up_repo: Result<RepoOpen>) -> Result<()>
             "unexpected error: {err}"
         );
     }
+    Ok(())
+}
+
+/// The init path must reject `chunk_size=0` too: init applies the same
+/// `ConfigOptions`, and an accepted zero size yields a repository whose
+/// restore silently drops every file (fixed-size) or panics (rabin).
+#[rstest]
+#[case(Chunker::FixedSize)]
+#[case(Chunker::Rabin)]
+fn test_init_chunk_size_zero_is_rejected(#[case] chunker: Chunker) -> Result<()> {
+    let be = RepositoryBackends::new(Arc::new(InMemoryBackend::new()), None);
+    let options = RepositoryOptions::default();
+    let repo = Repository::new(&options, &be)?;
+    let key_opts = KeyOptions::default();
+    let config_opts = ConfigOptions::default()
+        .set_chunker(chunker)
+        .set_chunk_size(ByteSize(0));
+    let creds = Credentials::password("test");
+    let err = repo
+        .init(&creds, &key_opts, &config_opts)
+        .expect_err("chunk_size=0 must be rejected at init");
+    assert!(
+        err.to_string()
+            .contains("chunk size must be greater than 0"),
+        "unexpected error: {err}"
+    );
     Ok(())
 }
