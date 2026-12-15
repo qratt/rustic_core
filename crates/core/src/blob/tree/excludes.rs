@@ -133,3 +133,41 @@ impl Excludes {
         Ok(overrides)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_glob_pattern_is_user_input_error() {
+        let err = Excludes {
+            globs: vec!["[".into()],
+            ..Default::default()
+        }
+        .as_override()
+        .unwrap_err();
+        assert!(format!("{err}").contains("invalid user input"));
+        assert!(!format!("{err}").contains("report it"));
+    }
+
+    #[test]
+    fn missing_glob_file_is_user_input_error() {
+        let err = Excludes {
+            glob_files: vec!["/definitely-missing-glob-file.xyz".into()],
+            ..Default::default()
+        }
+        .as_override()
+        .unwrap_err();
+        assert!(format!("{err}").contains("invalid user input"));
+        assert!(!format!("{err}").contains("report it"));
+    }
+
+    #[test]
+    fn valid_globs_build() {
+        let ex = Excludes {
+            globs: vec!["*.log".into(), "!*.txt".into()],
+            ..Default::default()
+        };
+        assert!(ex.as_override().is_ok());
+    }
+}
