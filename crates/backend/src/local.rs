@@ -654,7 +654,8 @@ mod tests {
     };
 
     use bytes::Bytes;
-    use rustic_core::{FileType, Id, WriteBackend};
+    use rustic_core::{FileType, Id, ReadBackend, WriteBackend};
+    use std::os::unix::fs::PermissionsExt;
 
     use super::LocalBackend;
 
@@ -703,5 +704,28 @@ mod tests {
         let hooks_ran = fs::read_to_string(marker).unwrap();
         fs::remove_dir_all(repo).unwrap();
         assert_eq!(hooks_ran, "createdeletecreate");
+    }
+    #[test]
+    fn listing_errors_are_not_swallowed() {
+        let repo = env::temp_dir().join(format!(
+            "rustic-list-errors-{}-{}",
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&repo).unwrap();
+        let backend = LocalBackend::new(repo.to_string_lossy(), []).unwrap();
+        // missing directory: empty listing (fresh repository)
+        assert_eq!(backend.list_with_size(FileType::Key).unwrap().len(), 0);
+        // unreadable directory: loud error, not an empty/partial list
+        fs::create_dir(repo.join("keys")).unwrap();
+        fs::write(repo.join("keys").join("0000"), b"x").unwrap();
+        fs::set_permissions(repo.join("keys"), fs::Permissions::from_mode(0o000)).unwrap();
+        let err = backend.list_with_size(FileType::Key).unwrap_err();
+        fs::set_permissions(repo.join("keys"), fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&repo);
+        assert!(format!("{err}").contains("Listing failed"), "{err}");
     }
 }
