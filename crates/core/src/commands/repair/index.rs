@@ -444,4 +444,106 @@ mod tests {
         );
         Ok(())
     }
+
+    /// `resolve_promotions` must drop the marked entries of every promoted
+    /// id - in both marked lists. Driven directly (no check_pack) so both
+    /// retain sites are pinned independently of the dedup path.
+    #[test]
+    fn resolve_promotions_drops_both_marked_lists() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let cache = dir.path().join("cache");
+        let backends = RepositoryBackends::new(Arc::new(MemBackend::default()), None);
+        let options = RepositoryOptions::default().cache_dir(cache);
+        let creds = Credentials::password("probe");
+        let repo = Repository::new(&options, &backends)?
+            .init(&creds, &KeyOptions::default(), &ConfigOptions::default())?
+            .to_indexed()?;
+
+        let mut checker = PackChecker::new(&repo)?;
+        let mut pack = IndexPack::default();
+        pack.id = PackId::from(crate::Id::random());
+        let pack_id = pack.id;
+        checker.promoted.insert(pack_id);
+
+        let mut delete_entry = pack.clone();
+        delete_entry.mark = IndexMarkType::Delete;
+        let mut recover_entry = pack;
+        recover_entry.mark = IndexMarkType::Recover;
+        let mut index = IndexFile::default();
+        index.packs_to_delete.push(delete_entry);
+        index.packs_to_recover.push(recover_entry);
+        let mut buffers = vec![(index, false)];
+        checker.resolve_promotions(&mut buffers);
+
+        assert!(
+            buffers[0].0.packs_to_delete.is_empty(),
+            "the Delete mark of a promoted pack survived resolve_promotions"
+        );
+        assert!(
+            buffers[0].0.packs_to_recover.is_empty(),
+            "the Recover mark of a promoted pack survived resolve_promotions"
+        );
+        Ok(())
+    }
+
+    /// Two marked entries for the same pack and no live entry must not
+    /// promote: the `&&` guard in the dedup match keeps the duplicate marked
+    /// entry dropped; flipped to `||` it would promote and re-add the pack
+    /// as a live entry, cancelling the mark.
+    #[test]
+    fn check_pack_does_not_promote_duplicate_marked() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let cache = dir.path().join("cache");
+        let backends = RepositoryBackends::new(Arc::new(MemBackend::default()), None);
+        let options = RepositoryOptions::default().cache_dir(cache);
+        let creds = Credentials::password("probe");
+        let src = tempdir()?;
+        fs::write(src.path().join("f.txt"), b"dedup probe\n")?;
+        let repo = Repository::new(&options, &backends)?
+            .init(&creds, &KeyOptions::default(), &ConfigOptions::default())?
+            .to_indexed_ids()?;
+        let paths = PathList::from_iter(Some(src.path().to_path_buf())).sanitize()?;
+        let _snap = repo.backup(
+            &BackupOptions::default().as_path(PathBuf::from("root")),
+            &paths,
+            SnapshotOptions::default().to_snapshot()?,
+        )?;
+        let repo = repo.to_indexed()?;
+        let be = repo.dbe();
+
+        let p = repo.progress_counter("listing index...");
+        let mut chosen: Option<IndexPack> = None;
+        for index in be.stream_all::<IndexFile>(&p)? {
+            if let Some(pk) = index?.1.packs.first() {
+                chosen = Some(pk.clone());
+                break;
+            }
+        }
+        let Some(pack) = chosen else {
+            anyhow::bail!("no pack in index");
+        };
+        let pack_id = pack.id;
+
+        let mut checker = PackChecker::new(&repo)?;
+        let mut marked1 = IndexFile::default();
+        let mut e1 = pack.clone();
+        e1.mark = IndexMarkType::Delete;
+        marked1.packs_to_delete.push(e1);
+        let mut marked2 = IndexFile::default();
+        let mut e2 = pack;
+        e2.mark = IndexMarkType::Delete;
+        marked2.packs_to_delete.push(e2);
+        let (a, _) = checker.check_pack(marked1, false);
+        let (b, _) = checker.check_pack(marked2, false);
+        let mut buffers = vec![(a, false), (b, false)];
+        checker.resolve_promotions(&mut buffers);
+
+        for (idx, (index, _)) in buffers.iter().enumerate() {
+            assert!(
+                !index.packs.iter().any(|p| p.id == pack_id),
+                "duplicate marked entry promoted in buffer {idx}"
+            );
+        }
+        Ok(())
+    }
 }
