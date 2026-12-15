@@ -149,7 +149,19 @@ impl LocalBackend {
             .ask_report()
         })?;
 
-        let replace_with = &[filename.to_str().unwrap(), tpe.dirname(), id.as_str()];
+        // The command template substitutes the path as text: a non-UTF8
+        // path cannot be represented, and a lossy form would target a
+        // DIFFERENT file. Fail loud instead (audit finding local.rs:152).
+        let filename_str = filename.to_str().ok_or_else(|| {
+            RusticError::new(
+                ErrorKind::InputOutput,
+                format!(
+                    "The command backend cannot handle the non-UTF8 path `{}`.",
+                    filename.display()
+                ),
+            )
+        })?;
+        let replace_with = &[filename_str, tpe.dirname(), id.as_str()];
 
         let actual_command = ac.replace_all(command, replace_with);
 
@@ -671,5 +683,30 @@ mod tests {
         let hooks_ran = fs::read_to_string(marker).unwrap();
         fs::remove_dir_all(repo).unwrap();
         assert_eq!(hooks_ran, "createdeletecreate");
+    }
+
+    /// The command backend must fail loud on a non-UTF8 path instead of
+    /// panicking (or templating a lossy, wrong path): audit finding
+    /// local.rs:152.
+    #[test]
+    fn test_call_command_non_utf8_path_fails_loud() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        let mut raw = b"/tmp/rustic-cmdtest-".to_vec();
+        raw.push(0xFF);
+        let path = std::path::PathBuf::from(OsString::from_vec(raw));
+        let err = LocalBackend::call_command(FileType::Pack, &Id::default(), &path, "true %file")
+            .unwrap_err();
+        assert!(err.to_string().contains("non-UTF8"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn test_call_command_utf8_path_ok() {
+        LocalBackend::call_command(
+            FileType::Pack,
+            &Id::default(),
+            std::path::Path::new("/tmp"),
+            "true %file %type %id",
+        )
+        .expect("valid command runs");
     }
 }
