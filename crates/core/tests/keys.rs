@@ -4,7 +4,8 @@ use std::{fs::File, io::Read, sync::Arc};
 use anyhow::Result;
 use rstest::rstest;
 use rustic_core::{
-    Credentials, FileType, Id, Repository, RepositoryBackends, RepositoryOptions, WriteBackend,
+    ConfigOptions, Credentials, FileType, Id, KeyOptions, ReadBackend, Repository,
+    RepositoryBackends, RepositoryOptions, WriteBackend,
 };
 use rustic_testing::backend::in_memory_backend::InMemoryBackend;
 use sha2::{Digest, Sha256};
@@ -91,5 +92,54 @@ fn add_to_be(be: &impl WriteBackend, tpe: FileType, file: &str) -> Result<()> {
 fn add_bytes_to_be(be: &impl WriteBackend, tpe: FileType, bytes: Vec<u8>) -> Result<()> {
     let id = Id::new(Sha256::digest(&bytes).into());
     be.write_bytes(tpe, &id, true, bytes.into())?;
+    Ok(())
+}
+
+#[test]
+// A stray key file from an interrupted `init` unwraps with the correct password but
+// wraps a different master key; `open` must skip it and find the key that decrypts
+// the config (rustic_core#684). Two independent inits with the same password give
+// two valid key files; the in-memory backend lists keys by id, so planting the
+// smaller-id key file into the larger-id repo makes the stray sort first
+// deterministically - that is the order under which the old code failed with C001
+// despite the correct password. (An earlier harvest-until-first-sort loop had a
+// ~1% flake: P(no draw sorts first in K) = 1/(K+1).)
+fn test_stray_key_listed_first_is_skipped() -> Result<()> {
+    let options = RepositoryOptions::default();
+    let be_a = Arc::new(InMemoryBackend::new());
+    Repository::new(&options, &RepositoryBackends::new(be_a.clone(), None))?
+        .init(
+            &Credentials::password("test"),
+            &KeyOptions::default(),
+            &ConfigOptions::default(),
+        )?;
+    let id_a = be_a.list(FileType::Key)?[0];
+    let be_b = Arc::new(InMemoryBackend::new());
+    Repository::new(&options, &RepositoryBackends::new(be_b.clone(), None))?
+        .init(
+            &Credentials::password("test"),
+            &KeyOptions::default(),
+            &ConfigOptions::default(),
+        )?;
+    let id_b = be_b.list(FileType::Key)?[0];
+    // stray = smaller id, planted into the repo whose real key has the larger id
+    let (be_real, id_stray, src_be, src_id) = if id_a < id_b {
+        (be_b, id_a, be_a, id_a)
+    } else {
+        (be_a, id_b, be_b, id_b)
+    };
+    be_real.write_bytes(
+        FileType::Key,
+        &id_stray,
+        true,
+        src_be.read_full(FileType::Key, &src_id)?.into(),
+    )?;
+
+    let backends = RepositoryBackends::new(be_real, None);
+    let repo = Repository::new(&options, &backends)?;
+    assert!(repo.open(&Credentials::password("test")).is_ok());
+    assert!(Repository::new(&options, &backends)?
+        .open(&Credentials::password("wrong"))
+        .is_err_and(|err| err.is_incorrect_password()));
     Ok(())
 }

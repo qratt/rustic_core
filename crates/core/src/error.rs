@@ -356,6 +356,12 @@ impl RusticError {
         self.error_code.as_ref().is_some_and(|c| c.as_str() == code)
     }
 
+    /// The [`ErrorKind`] of this error.
+    #[must_use]
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
     /// Checks if the error is due to an incorrect password
     pub fn is_incorrect_password(&self) -> bool {
         self.is_code("C002")

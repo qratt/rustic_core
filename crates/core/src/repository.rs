@@ -63,7 +63,7 @@ use crate::{
     repofile::{
         ConfigFile, KeyId, PathList, RepoFile, RepoId, SnapshotFile, SnapshotSummary, Tree,
         configfile::ConfigId,
-        keyfile::{MasterKey, find_key_in_backend},
+        keyfile::{MasterKey, find_keys_in_backend},
         snapshotfile::SnapshotId,
     },
     repository::{
@@ -411,17 +411,20 @@ impl<S> Repository<S> {
             }
         }
 
-        let (key, key_id) = match credentials {
+        let candidates = match credentials {
             Credentials::Password(password) => {
-                let (key, key_id) = if use_hot {
-                    find_key_in_backend(&self.be, &password, None)?
+                let candidates = if use_hot {
+                    find_keys_in_backend(&self.be, &password)?
                 } else {
-                    find_key_in_backend(&self.be_cold, &password, None)?
+                    find_keys_in_backend(&self.be_cold, &password)?
                 };
                 info!("repository {}: password is correct.", self.name);
-                (key, Some(key_id))
+                candidates
+                    .into_iter()
+                    .map(|(key, key_id)| (key, Some(key_id)))
+                    .collect()
             }
-            Credentials::Masterkey(key) => (key.key(), None),
+            Credentials::Masterkey(key) => vec![(key.key(), None)],
         };
 
         // Initialize a new repository with given credentials and options.
@@ -432,12 +435,30 @@ impl<S> Repository<S> {
             self.warm_up_wait(std::iter::once(config_id))?;
             self.be_cold.clone()
         };
-        let dbe = DecryptBackend::new(be, key);
-        let mut config: ConfigFile = dbe.get_file(&config_id)?;
-        if !use_hot && self.be_hot.is_some() {
-            config.is_hot = Some(true);
+        // A stray key file unwraps with the password but wraps a different master
+        // key; keep searching until one decrypts the config instead of failing on
+        // the first key the password unwraps.
+        let mut last_err: Option<Box<RusticError>> = None;
+        for (key, key_id) in candidates {
+            let dbe = DecryptBackend::new(be.clone(), key);
+            let loaded: RusticResult<ConfigFile> = dbe.get_file(&config_id);
+            match loaded {
+                Ok(mut config) => {
+                    if !use_hot && self.be_hot.is_some() {
+                        config.is_hot = Some(true);
+                    }
+                    return self.open_raw(key, key_id, config);
+                }
+                Err(err) if err.kind() == ErrorKind::Cryptography => last_err = Some(err),
+                Err(err) => return Err(err),
+            }
         }
-        self.open_raw(key, key_id, config)
+        Err(last_err.unwrap_or_else(|| {
+            RusticError::new(
+                ErrorKind::Key,
+                "No key file could decrypt the repository config.",
+            )
+        }))
     }
 
     /// Initialize a new repository with given credentials and options.
@@ -1911,3 +1932,4 @@ impl<S: IndexedFull> Repository<S> {
         rewrite_snapshots_and_trees(self, snapshots, opts, tree_opts)
     }
 }
+
