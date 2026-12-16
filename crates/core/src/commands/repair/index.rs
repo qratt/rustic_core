@@ -11,7 +11,7 @@ use crate::{
     },
     error::{ErrorKind, RusticError, RusticResult},
     index::{GlobalIndex, binarysorted::IndexCollector, indexer::Indexer},
-    repofile::{IndexFile, IndexPack, PackHeader, PackHeaderRef, packfile::PackId},
+    repofile::{IndexFile, IndexId, IndexPack, PackHeader, PackHeaderRef, packfile::PackId},
     repository::{Open, Repository},
 };
 
@@ -53,8 +53,29 @@ pub(crate) fn repair_index<S: Open>(
     let mut checker = PackChecker::new(repo)?;
 
     let p = repo.progress_counter("reading index...");
-    for index in be.stream_all::<IndexFile>(&p)? {
-        let (index_id, index) = index?;
+    let index_ids: Vec<IndexId> = be
+        .list(FileType::Index)?
+        .into_iter()
+        .map(IndexId::from)
+        .collect();
+    p.set_length(index_ids.len());
+    for index_id in index_ids {
+        // An undecryptable index file must not abort repair: the packs still
+        // hold every blob and the rebuild below re-derives the entries
+        // (restic's repair index rebuilds over damaged indexes likewise).
+        let index = match be.get_file::<IndexFile>(&index_id) {
+            Ok(index) => index,
+            Err(err) => {
+                warn!(
+                    "unreadable index file {index_id}, removed and rebuilt from packs during repair: {err}"
+                );
+                // drop the unreadable file: its entries are re-derived from
+                // the packs below, and leaving it would fail every later load
+                be.remove(FileType::Index, &index_id, true)?;
+                p.inc(1);
+                continue;
+            }
+        };
         let (new_index, changed) = checker.check_pack(index, opts.read_all);
         match (changed, dry_run) {
             (true, true) => info!("would have modified index file {index_id}"),
@@ -66,6 +87,7 @@ pub(crate) fn repair_index<S: Open>(
             }
             (false, _) => {} // nothing to do
         }
+        p.inc(1);
     }
     p.finish();
 
