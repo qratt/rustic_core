@@ -713,19 +713,26 @@ impl SnapshotFile {
                 Self::fill_missing(be, Vec::new(), all_ids.as_slice(), |_| true, p)
             }
             Some(max_n) => {
-                let ids: BTreeMap<_, _> = requests
-                    .ids
-                    .iter()
-                    .enumerate()
-                    .map(|(num, r)| (r, num))
-                    .collect();
-                let mut vec_ids = vec![Self::default(); ids.len()];
+                // Map each requested id to all positions it occupies among the explicit id
+                // requests. Duplicated ids need one slot per occurrence, hence
+                // `BTreeMap<_, Vec<usize>>` instead of `BTreeMap<_, usize>`: the latter
+                // collapses duplicates, mis-sizes `vec_ids`, and is then indexed with
+                // last-occurrence positions (panic) or leaves slots unfilled.
+                let mut ids_slots: BTreeMap<SnapshotId, Vec<usize>> = BTreeMap::new();
+                for (num, id) in requests.ids.iter().enumerate() {
+                    ids_slots.entry(*id).or_default().push(num);
+                }
+                let mut vec_ids = vec![Self::default(); requests.ids.len()];
+                let mut found_ids: BTreeSet<SnapshotId> = BTreeSet::new();
                 let mut ids_starts_with = FindUniqueResults::new(&requests.starts_with);
 
                 // search for id names while iterating snapshots to get latest ones
                 let iter = Self::iter_all_from_backend(be, predicate, p)?.inspect(|sn| {
-                    if let Some(idx) = ids.get(&sn.id) {
-                        vec_ids[*idx] = sn.clone();
+                    if let Some(slots) = ids_slots.get(&sn.id) {
+                        for &num in slots {
+                            vec_ids[num] = sn.clone();
+                        }
+                        _ = found_ids.insert(sn.id);
                     }
                     ids_starts_with.add_item(
                         sn.clone(),
@@ -735,6 +742,29 @@ impl SnapshotFile {
                 });
                 let latest = Self::latest_n_from_iter(max_n, iter)?;
                 let vec_ids_starts_with = ids_starts_with.assert_found(&requests.starts_with)?;
+
+                // Resolve explicit ids not found while iterating (filtered out by the
+                // predicate) directly from the backend, bypassing the predicate - this
+                // mirrors the branch without `latest` requests. Ids that are missing
+                // altogether error here instead of silently yielding a default
+                // (zero-id) snapshot.
+                let missing_ids: Vec<Id> = ids_slots
+                    .keys()
+                    .filter(|id| !found_ids.contains(*id))
+                    .map(|id| id.into_inner())
+                    .collect();
+                if !missing_ids.is_empty() {
+                    // with an always-true filter, `fill_missing` returns exactly one
+                    // snapshot per requested id, in order (missing ids error above)
+                    let filled = Self::fill_missing(be, Vec::new(), &missing_ids, |_| true, p)?;
+                    for (id, snap) in missing_ids.iter().zip(filled) {
+                        if let Some(slots) = ids_slots.get(&SnapshotId::from(*id)) {
+                            for &num in slots {
+                                vec_ids[num] = snap.clone();
+                            }
+                        }
+                    }
+                }
                 Ok(requests.map_results(&latest, vec_ids_starts_with, vec_ids))
             }
         }
@@ -1442,9 +1472,15 @@ mod tests {
             // unordered ids
             Ok(vec![(id2, 0), (id3, 0), (id1, 0)])
         });
-        let _ = back
-            .expect_read_full()
-            .returning(move |_tpe, id| Ok(snapshot_files.get(id).unwrap().clone()));
+        let _ = back.expect_read_full().returning(move |_tpe, id| {
+            snapshot_files.get(id).cloned().ok_or_else(|| {
+                RusticError::with_source(
+                    ErrorKind::Backend,
+                    "Failed to read the contents of the file.",
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "file not found"),
+                )
+            })
+        });
 
         let mut be = DecryptBackend::new(Arc::new(back), key);
         be.set_zstd(None);
@@ -1566,6 +1602,78 @@ mod tests {
         .unwrap();
         let ids: Vec<_> = snaps.iter().map(|sn| *sn.id).collect();
         assert_eq!(ids, vec![id3, id1, id3]);
+    }
+
+    #[rstest]
+    fn test_snapshot_file_from_strs_duplicate_ids_with_latest() {
+        let p = Progress::new(NoProgress);
+        let (be, [id1, _id2, id3]) = setup_mock_backend();
+
+        // A duplicated explicit id together with a `latest` request must not panic:
+        // every occurrence of the id gets its own result slot.
+        let snaps = SnapshotFile::from_strs(
+            &be,
+            &[
+                "latest",
+                "0011223344556677001122334455667700112233445566770000000000000001",
+                "0011223344556677001122334455667700112233445566770000000000000001",
+            ],
+            |_sn| true,
+            &p,
+        )
+        .unwrap();
+        let ids: Vec<_> = snaps.iter().map(|sn| *sn.id).collect();
+        assert_eq!(ids, vec![id3, id1, id1]);
+    }
+
+    #[rstest]
+    fn test_snapshot_file_from_strs_missing_id_with_latest() {
+        let p = Progress::new(NoProgress);
+        let (be, [_id1, _id2, _id3]) = setup_mock_backend();
+
+        // A nonexistent explicit id together with a `latest` request must fail loud,
+        // like the branch without `latest` requests does - not silently yield a
+        // default (zero-id) snapshot.
+        let missing = "0041223344556677001122334455667700112233445566770000000000000004";
+        let res = SnapshotFile::from_strs(&be, &["latest", missing], |_sn| true, &p);
+        assert!(res.is_err(), "expected an error, got: {res:?}");
+
+        // duplicated missing ids fail loud too
+        let res = SnapshotFile::from_strs(&be, &["latest", missing, missing], |_sn| true, &p);
+        assert!(res.is_err(), "expected an error, got: {res:?}");
+    }
+
+    #[rstest]
+    fn test_snapshot_file_from_strs_filtered_id_with_latest() {
+        let p = Progress::new(NoProgress);
+        let (be, [id1, _id2, id3]) = setup_mock_backend();
+
+        // Control: without a `latest` request, an explicit id bypasses the filter.
+        let snaps = SnapshotFile::from_strs(
+            &be,
+            &["0011223344556677001122334455667700112233445566770000000000000001"],
+            |sn| sn.id != SnapshotId(id1),
+            &p,
+        )
+        .unwrap();
+        let ids: Vec<_> = snaps.iter().map(|sn| *sn.id).collect();
+        assert_eq!(ids, vec![id1]);
+
+        // With a `latest` request, an explicit id excluded by the filter must still
+        // be resolved (explicit ids bypass the filter in both branches) - not
+        // silently yield a default (zero-id) snapshot.
+        let snaps = SnapshotFile::from_strs(
+            &be,
+            &[
+                "latest",
+                "0011223344556677001122334455667700112233445566770000000000000001",
+            ],
+            |sn| sn.id != SnapshotId(id1),
+            &p,
+        )
+        .unwrap();
+        let ids: Vec<_> = snaps.iter().map(|sn| *sn.id).collect();
+        assert_eq!(ids, vec![id3, id1]);
     }
 
     #[test]
