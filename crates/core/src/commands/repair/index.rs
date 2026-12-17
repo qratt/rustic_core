@@ -647,6 +647,107 @@ mod tests {
         Ok(())
     }
 
+    /// A warm read cache must not mask backend index corruption from
+    /// repair: the eviction drops the cached copies of exactly the objects
+    /// the command validates, so the corrupt backend bytes are observed and
+    /// the index is rebuilt from the pack payloads — instead of the
+    /// cache-first read serving the healthy copy and repair exiting
+    /// "nothing to do" while `check` keeps failing on the raw backend.
+    /// The discriminator is the raw backend content: untouched corruption
+    /// means repair never saw it.
+    #[test]
+    fn repair_index_warm_cache_does_not_mask_backend_corruption() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let cache = dir.path().join("cache");
+        let backend = Arc::new(MemBackend::default());
+        let backends = RepositoryBackends::new(backend.clone(), None);
+        let options = RepositoryOptions::default().cache_dir(cache);
+        let creds = Credentials::password("probe");
+        let src = tempdir()?;
+        fs::write(src.path().join("f.txt"), b"cache mask ***")?;
+        let repo = Repository::new(&options, &backends)?
+            .init(&creds, &KeyOptions::default(), &ConfigOptions::default())?
+            .to_indexed_ids()?;
+        let paths = PathList::from_iter(Some(src.path().to_path_buf())).sanitize()?;
+        let _snap = repo.backup(
+            &BackupOptions::default().as_path(PathBuf::from("root")),
+            &paths,
+            SnapshotOptions::default().to_snapshot()?,
+        )?;
+        let repo = repo.to_indexed()?;
+        let be = repo.dbe();
+
+        // pick an index file and a pack it references
+        let index_ids = be.list_with_size(FileType::Index)?;
+        let Some((index_id, _)) = index_ids.first().copied() else {
+            anyhow::bail!("no index file");
+        };
+        let p = repo.progress_counter("reading index...");
+        let mut pack_id = None;
+        for index in be.stream_all::<IndexFile>(&p)? {
+            if let Some(pk) = index?.1.packs.first() {
+                pack_id = Some(pk.id);
+                break;
+            }
+        }
+        let Some(pack_id) = pack_id else {
+            anyhow::bail!("no pack in index");
+        };
+
+        // precondition: the write-through cache holds a healthy copy of
+        // the index file (otherwise the test would not exercise masking)
+        let cache_handle = repo.cache().expect("cache configured");
+        assert!(
+            cache_handle
+                .read_full(FileType::Index, &index_id)?
+                .is_some(),
+            "the cached index copy is missing after backup"
+        );
+
+        // corrupt the BACKEND copy directly, bypassing the cache: flip a
+        // byte mid-file so AEAD authentication fails
+        let corrupted = {
+            let mut bytes = backend.map.lock().unwrap()[FileType::Index]
+                .get(&index_id)
+                .expect("index file in backend")
+                .to_vec();
+            let mid = bytes.len() / 2;
+            bytes[mid] ^= 0x40;
+            let _ = backend.map.lock().unwrap()[FileType::Index]
+                .insert(index_id, Bytes::from(bytes.clone()));
+            bytes
+        };
+
+        // the cache-first read still serves the healthy copy: the masking
+        // is live (a corrupt backend would fail authentication here)
+        let _ = be.get_file::<IndexFile>(&IndexId::from(index_id))?;
+
+        repair_index(&repo, RepairIndexOptions { read_all: false }, false)?;
+
+        // repair observed the true backend state: the corrupt bytes are
+        // gone (removed and replaced by the rebuild from pack payloads)
+        let after = backend.map.lock().unwrap()[FileType::Index]
+            .get(&index_id)
+            .cloned();
+        assert_ne!(
+            after.map(|b| b.to_vec()),
+            Some(corrupted),
+            "repair index did not observe the backend corruption (the warm cache masked it)"
+        );
+
+        // and the repository stays consistent: the index is readable and
+        // still references the pack
+        let p = repo.progress_counter("reading index...");
+        let mut found = false;
+        for index in be.stream_all::<IndexFile>(&p)? {
+            if index?.1.packs.iter().any(|pk| pk.id == pack_id) {
+                found = true;
+            }
+        }
+        assert!(found, "the pack is missing from the index after repair");
+        Ok(())
+    }
+
     /// Dry-run must not mutate the backend, even with an unreadable index
     /// present (the removal and the rebuild are the mutating half).
     #[test]
