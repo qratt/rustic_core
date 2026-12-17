@@ -1427,7 +1427,7 @@ mod tests {
         // list and the read disagree, e.g. concurrent forget)
         let id = Id::random();
         let mut mock = MockBackend::new();
-        mock.expect_read_full().times(1).returning(|_, _| {
+        _ = mock.expect_read_full().times(1).returning(|_, _| {
             Err(RusticError::with_source(
                 ErrorKind::Backend,
                 "Failed to read the contents of the file. Please check the file and try again.",
@@ -1435,19 +1435,12 @@ mod tests {
             ))
         });
         let be = DecryptBackend::new(Arc::new(mock), Key::new());
-        let res = SnapshotFile::fill_missing(
-            &be,
-            Vec::new(),
-            &[id],
-            |_| true,
-            &crate::progress::Progress::hidden(),
-        );
+        let res = SnapshotFile::fill_missing(&be, Vec::new(), &[id], |_| true, &Progress::hidden());
         let err = res.unwrap_err();
+        let id_hex = id.to_hex().to_string();
         assert!(
-            err.to_string().contains(&format!(
-                "No suitable id found for `{}`.",
-                id.to_hex().to_string()
-            )),
+            err.to_string()
+                .contains(&format!("No suitable id found for `{id_hex}`.")),
             "Err is: {err}"
         );
     }
