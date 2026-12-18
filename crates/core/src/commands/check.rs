@@ -1287,4 +1287,38 @@ mod tests {
             "expected PackReadLengthMismatch, got {findings:?}"
         );
     }
+
+    /// the pack-HEADER short-read path (repro shape: truncated pack → the
+    /// header `read_partial` returns fewer bytes than `header_len + 4`). Uses a
+    /// pack with no blobs so the blob-chunk loop is skipped and the header read
+    /// is reached directly.
+    #[rstest]
+    fn test_check_pack_short_header_read_is_reported_not_panicking() {
+        use crate::{
+            backend::decrypt::DecryptBackend, crypto::aespoly1305::Key, id::Id,
+            progress::NoProgress, repofile::indexfile::IndexMarkType,
+        };
+        use std::sync::Arc;
+
+        let be = DecryptBackend::new(Arc::new(ShortReadBackend), Key::new());
+        let index_pack = IndexPack {
+            id: PackId::from(Id::random()),
+            blobs: Vec::new(),
+            time: None,
+            size: Some(2000),
+            mark: IndexMarkType::None,
+        };
+        let collector = CheckResultsCollector::default();
+        let p = Progress::new(NoProgress);
+        // header_len computed from an empty blob list; the short header read must
+        // be reported, not panic in split_to
+        check_pack(&be, index_pack, &p, &collector).unwrap();
+        let findings = collector.into_check_results().0;
+        assert!(
+            findings
+                .iter()
+                .any(|(_, e)| matches!(e, CheckError::PackReadLengthMismatch { .. })),
+            "expected PackReadLengthMismatch on the header path, got {findings:?}"
+        );
+    }
 }
