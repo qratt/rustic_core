@@ -1,0 +1,21 @@
+--- crates/core/src/repofile/packfile.rs
++++ replace < with == in PackHeader::from_file
+@@ -316,17 +316,17 @@
+         } else {
+             // size_guess was too small; we have to read again
+             let offset = pack_size - size_real - constants::LENGTH_LEN;
+             be.read_partial(FileType::Pack, &id, false, offset, size_real)?
+         };
+ 
+         // the (re-)read header can also be short (same fault): `decrypt`/
+         // `from_binary` would then read past the buffer. Report it cleanly.
+-        if u32::try_from(data.len()).unwrap_or(u32::MAX) < size_real {
++        if u32::try_from(data.len()).unwrap_or(u32::MAX) == /* ~ changed by cargo-mutants ~ */ size_real {
+             return Err(RusticError::new(
+                 ErrorKind::Repository,
+                 format!(
+                     "pack {id}: returned truncated data reading the header body: expected at least {size_real} bytes, got {}",
+                     data.len()
+                 ),
+             ));
+         }

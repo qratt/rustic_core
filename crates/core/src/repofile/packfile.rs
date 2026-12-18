@@ -502,4 +502,80 @@ mod tests {
             "expected a truncated-data error, got: {err}"
         );
     }
+
+    /// a backend whose first (header-length) read is full but whose second
+    /// (header-body) read is short: exercises the `size_real` guard at :324,
+    /// which the halving `ShortReadBackend` never reaches (it fails the first
+    /// guard first). RED on main: the short header body panics in `decrypt` /
+    /// `from_binary` (reads past the buffer).
+    #[test]
+    fn test_pack_header_short_body_read_is_reported_not_panicking() {
+        struct ShortBodyBackend;
+        impl Clone for ShortBodyBackend {
+            fn clone(&self) -> Self {
+                Self
+            }
+        }
+        impl ReadBackend for ShortBodyBackend {
+            fn location(&self) -> String {
+                "short-body-test".to_string()
+            }
+            fn list_with_size(&self, _tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
+                Ok(Vec::new())
+            }
+            fn read_full(&self, _tpe: FileType, _id: &Id) -> RusticResult<Bytes> {
+                Ok(Bytes::new())
+            }
+            fn read_partial(
+                &self,
+                _tpe: FileType,
+                _id: &Id,
+                _cacheable: bool,
+                offset: u32,
+                length: u32,
+            ) -> RusticResult<Bytes> {
+                // first read (offset = pack_size - read_size = 1996) is full;
+                // the header-body re-read (offset = pack_size - size_real - 4)
+                // is short. size_real is parsed from the first read's bytes, so
+                // set them to a LITTLE-endian u32 (64) -> re-read offset
+                // 2000-64-4 = 1932, halved to 32 < 64 -> the :324 guard fires.
+                if offset == 1996 {
+                    Ok(Bytes::from(vec![64, 0, 0, 0]))
+                } else if offset == 1932 {
+                    Ok(Bytes::from(vec![0; 32]))
+                } else {
+                    Ok(Bytes::from(vec![0; length as usize]))
+                }
+            }
+            fn warmup_path(&self, _tpe: FileType, _id: &Id) -> String {
+                String::new()
+            }
+        }
+        impl WriteBackend for ShortBodyBackend {
+            fn write_bytes(
+                &self,
+                _tpe: FileType,
+                _id: &Id,
+                _cacheable: bool,
+                _content: BytesList,
+            ) -> RusticResult<()> {
+                unimplemented!("read-only test backend")
+            }
+            fn remove(&self, _tpe: FileType, _id: &Id, _cacheable: bool) -> RusticResult<()> {
+                unimplemented!("read-only test backend")
+            }
+        }
+
+        let be = DecryptBackend::new(Arc::new(ShortBodyBackend), Key::new());
+        let pack_id = PackId::from(Id::random());
+        // size_hint 0 -> size_guess 0, so the first read (offset = pack_size-4,
+        // length 4) is full and its 4 bytes parse as size_real; make size_real
+        // large (100) so the body re-read at offset < pack_size-4 is halved to
+        // 50 < 100 -> the :324 guard must fire (not the decrypt <16-byte check).
+        let err = PackHeader::from_file(&be, pack_id, Some(0), 2000).unwrap_err();
+        assert!(
+            err.to_string().contains("truncated data"),
+            "expected a truncated-data error, got: {err}"
+        );
+    }
 }

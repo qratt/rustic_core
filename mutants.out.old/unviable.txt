@@ -1,0 +1,9 @@
+crates/core/src/repofile/packfile.rs:268:9: replace PackHeader::from_file -> RusticResult<Self> with RusticResult::new()
+crates/core/src/repofile/packfile.rs:280:58: replace < with == in PackHeader::from_file
+crates/core/src/repofile/packfile.rs:324:58: replace < with == in PackHeader::from_file
+crates/core/src/repofile/packfile.rs:280:58: replace < with > in PackHeader::from_file
+crates/core/src/repofile/packfile.rs:324:58: replace < with <= in PackHeader::from_file
+crates/core/src/repofile/packfile.rs:280:58: replace < with <= in PackHeader::from_file
+crates/core/src/repofile/packfile.rs:268:9: replace PackHeader::from_file -> RusticResult<Self> with RusticResult::from(Default::default())
+crates/core/src/repofile/packfile.rs:324:58: replace < with > in PackHeader::from_file
+crates/core/src/repofile/packfile.rs:268:9: replace PackHeader::from_file -> RusticResult<Self> with RusticResult::new(Default::default())

@@ -1,0 +1,21 @@
+--- crates/core/src/repofile/packfile.rs
++++ replace < with == in PackHeader::from_file
+@@ -272,17 +272,17 @@
+         let offset = pack_size - read_size;
+         let mut data = be.read_partial(FileType::Pack, &id, false, offset, read_size)?;
+ 
+         // a backend may deliver fewer bytes than requested (short/torn read,
+         // lying range response): the header-length field at the tail would be
+         // missing and `split_off(size_guess)` below would panic. Report it as a
+         // clean error; the repair caller treats an unreadable header as "remove
+         // from index".
+-        if u32::try_from(data.len()).unwrap_or(u32::MAX) < read_size {
++        if u32::try_from(data.len()).unwrap_or(u32::MAX) == /* ~ changed by cargo-mutants ~ */ read_size {
+             return Err(RusticError::new(
+                 ErrorKind::Repository,
+                 format!(
+                     "pack {id}: returned truncated data reading the header: expected at least {read_size} bytes, got {}",
+                     data.len()
+                 ),
+             ));
+         }
