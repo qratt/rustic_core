@@ -657,7 +657,9 @@ impl<C: CryptoKey> ReadBackend for DecryptBackend<C> {
         if matches!(tpe, FileType::Snapshot | FileType::Index) && hash(&data) != *id {
             return Err(RusticError::new(
                 ErrorKind::Verification,
-                format!("file of type {tpe} with id {id} does not match its content - it was substituted, rolled back, or corrupted"),
+                format!(
+                    "file of type {tpe} with id {id} does not match its content - it was substituted, rolled back, or corrupted"
+                ),
             ));
         }
         Ok(data)

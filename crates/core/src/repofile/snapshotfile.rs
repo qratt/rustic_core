@@ -1560,13 +1560,8 @@ mod tests {
         );
 
         // only (parts of) ids
-        let snaps = SnapshotFile::from_strs(
-            &be,
-            &[h3.as_str(), &h1.as_str()[..8]],
-            |_sn| true,
-            &p,
-        )
-        .unwrap();
+        let snaps = SnapshotFile::from_strs(&be, &[h3.as_str(), &h1.as_str()[..8]], |_sn| true, &p)
+            .unwrap();
         let ids: Vec<_> = snaps.iter().map(|sn| *sn.id).collect();
         assert_eq!(ids, vec![id3, id1]);
 
