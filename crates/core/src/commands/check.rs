@@ -689,6 +689,27 @@ fn check_trees<S: Open>(
     Ok(packs)
 }
 
+/// A backend may deliver fewer bytes than requested (short/torn write, lying
+/// range response). Report it as a check error instead of letting the caller
+/// panic in `split_to`/slicing. Returns `true` if the read was short.
+fn report_if_short_read(
+    id: PackId,
+    expected: u32,
+    data: &[u8],
+    collector: &CheckResultsCollector,
+) -> bool {
+    if data.len() != expected as usize {
+        let actual = u32::try_from(data.len()).unwrap_or(u32::MAX);
+        collector.add_error(CheckError::PackReadLengthMismatch {
+            id,
+            expected,
+            actual,
+        });
+        return true;
+    }
+    false
+}
+
 /// Check if a pack is valid
 ///
 /// # Arguments
@@ -725,39 +746,7 @@ fn check_pack(
         .map(|blob| BlobLocations::from_blob_location(blob.location, blob.id))
         .coalesce(BlobLocations::coalesce)
         .collect();
-    for chunk in blob_chunks {
-        let mut data = match be.read_partial(FileType::Pack, &id, false, chunk.offset, chunk.length)
-        {
-            Ok(data) => data,
-            Err(err) => {
-                collector.add_error(CheckError::ErrorReadingPack { id, source: err });
-                continue;
-            }
-        };
-        hasher.update(&data);
-
-        for (blob, blob_id) in chunk.blobs {
-            let mut blob_data = be.decrypt(&data.split_to(blob.length as usize))?;
-
-            // TODO: this is identical to backend/decrypt.rs; unify these two parts!
-            if let Some(length) = blob.uncompressed_length {
-                blob_data = decode_all(&*blob_data).unwrap();
-                if blob_data.len() != length.get() as usize {
-                    collector.add_error(CheckError::PackBlobLengthMismatch { id, blob_id });
-                }
-            }
-
-            let comp_id = BlobId::from(hash(&blob_data));
-            if blob_id != comp_id {
-                collector.add_error(CheckError::PackBlobHashMismatch {
-                    id,
-                    blob_id,
-                    comp_id,
-                });
-            }
-            p.inc(blob.length.into());
-        }
-    }
+    check_pack_blobs(be, id, &blob_chunks, p, collector, &mut hasher)?;
 
     // read pack header
     let mut data = match be.read_partial(
@@ -773,6 +762,9 @@ fn check_pack(
             return Ok(());
         }
     };
+    if report_if_short_read(id, header_len + 4, &data, collector) {
+        return Ok(());
+    }
     hasher.update(&data);
 
     let comp_id = PackId::from(hasher.finalize());
@@ -821,6 +813,59 @@ fn check_pack(
         });
     }
     p.inc(u64::from(header_len) + 4);
+    Ok(())
+}
+
+/// Check the blobs of a pack by reading them in coalesced chunks, feeding the
+/// running pack hash. A short read (backend delivering fewer bytes than
+/// requested) is reported instead of panicking in `split_to`.
+fn check_pack_blobs(
+    be: &impl DecryptReadBackend,
+    id: PackId,
+    blob_chunks: &[BlobLocations<BlobId>],
+    p: &Progress,
+    collector: &CheckResultsCollector,
+    hasher: &mut Hasher,
+) -> RusticResult<()> {
+    for chunk in blob_chunks {
+        let mut data = match be.read_partial(FileType::Pack, &id, false, chunk.offset, chunk.length)
+        {
+            Ok(data) => data,
+            Err(err) => {
+                collector.add_error(CheckError::ErrorReadingPack { id, source: err });
+                continue;
+            }
+        };
+        if report_if_short_read(id, chunk.length, &data, collector) {
+            continue;
+        }
+        hasher.update(&data);
+
+        for (blob, blob_id) in &chunk.blobs {
+            let mut blob_data = be.decrypt(&data.split_to(blob.length as usize))?;
+
+            // TODO: this is identical to backend/decrypt.rs; unify these two parts!
+            if let Some(length) = blob.uncompressed_length {
+                blob_data = decode_all(&*blob_data).unwrap();
+                if blob_data.len() != length.get() as usize {
+                    collector.add_error(CheckError::PackBlobLengthMismatch {
+                        id,
+                        blob_id: *blob_id,
+                    });
+                }
+            }
+
+            let comp_id = BlobId::from(hash(&blob_data));
+            if blob_id != &comp_id {
+                collector.add_error(CheckError::PackBlobHashMismatch {
+                    id,
+                    blob_id: *blob_id,
+                    comp_id,
+                });
+            }
+            p.inc(u64::from(blob.length));
+        }
+    }
     Ok(())
 }
 
@@ -943,6 +988,12 @@ pub enum CheckError {
     PackHeaderMismatchIndex { id: PackId },
     /// pack {id}, blob {blob_id}: Actual uncompressed length does not fit saved uncompressed length
     PackBlobLengthMismatch { id: PackId, blob_id: BlobId },
+    /// pack {id}: backend returned {actual} instead of the expected {expected} bytes
+    PackReadLengthMismatch {
+        id: PackId,
+        expected: u32,
+        actual: u32,
+    },
     /// pack {id}, blob {blob_id}: Hash mismatch. Computed hash: {comp_id}
     PackBlobHashMismatch {
         id: PackId,
@@ -1028,6 +1079,8 @@ impl CheckResultsCollector {
 #[cfg(test)]
 mod tests {
     use crate::repofile::RusticTime;
+    use crate::{BytesList, backend::WriteBackend};
+    use bytes::Bytes;
 
     use super::*;
     use insta::assert_ron_snapshot;
@@ -1144,5 +1197,94 @@ mod tests {
         run_with("5/5");
 
         assert!(all_packs.is_empty());
+    }
+
+    /// a backend that delivers fewer bytes than requested (short/torn write,
+    /// lying range response) must be reported, not panicked on
+    struct ShortReadBackend;
+
+    impl Clone for ShortReadBackend {
+        fn clone(&self) -> Self {
+            Self
+        }
+    }
+
+    impl ReadBackend for ShortReadBackend {
+        fn location(&self) -> String {
+            "short-read-test".to_string()
+        }
+        fn list_with_size(&self, _tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
+            Ok(Vec::new())
+        }
+        fn read_full(&self, _tpe: FileType, _id: &Id) -> RusticResult<Bytes> {
+            Ok(Bytes::new())
+        }
+        fn read_partial(
+            &self,
+            _tpe: FileType,
+            _id: &Id,
+            _cacheable: bool,
+            _offset: u32,
+            length: u32,
+        ) -> RusticResult<Bytes> {
+            // deliver half of what was requested
+            Ok(Bytes::from(vec![0; length as usize / 2]))
+        }
+        fn warmup_path(&self, _tpe: FileType, _id: &Id) -> String {
+            String::new()
+        }
+    }
+
+    impl WriteBackend for ShortReadBackend {
+        fn write_bytes(
+            &self,
+            _tpe: FileType,
+            _id: &Id,
+            _cacheable: bool,
+            _content: BytesList,
+        ) -> RusticResult<()> {
+            unimplemented!("read-only test backend")
+        }
+        fn remove(&self, _tpe: FileType, _id: &Id, _cacheable: bool) -> RusticResult<()> {
+            unimplemented!("read-only test backend")
+        }
+    }
+
+    #[rstest]
+    fn test_check_pack_short_read_is_reported_not_panicking() {
+        use crate::{
+            backend::decrypt::DecryptBackend, blob::BlobLocation, crypto::aespoly1305::Key, id::Id,
+            progress::NoProgress, repofile::indexfile::IndexMarkType,
+        };
+        use std::sync::Arc;
+
+        let be = DecryptBackend::new(Arc::new(ShortReadBackend), Key::new());
+        let pack_id = PackId::from(Id::random());
+        let index_pack = IndexPack {
+            id: pack_id,
+            blobs: vec![crate::repofile::IndexBlob {
+                id: BlobId::from(Id::random()),
+                tpe: BlobType::Data,
+                location: BlobLocation {
+                    offset: 0,
+                    length: 1000,
+                    uncompressed_length: None,
+                },
+            }],
+            time: None,
+            size: Some(2000),
+            mark: IndexMarkType::None,
+        };
+        let collector = CheckResultsCollector::default();
+        let p = Progress::new(NoProgress);
+        // must not panic (main: split_to out of bounds) and must report the short read
+        check_pack(&be, index_pack, &p, &collector).unwrap();
+        let findings = collector.into_check_results().0;
+        assert!(
+            findings
+                .iter()
+                .any(|(_, e)| matches!(e, CheckError::PackReadLengthMismatch { .. })),
+            "expected PackReadLengthMismatch, got {findings:?}"
+        );
     }
 }
