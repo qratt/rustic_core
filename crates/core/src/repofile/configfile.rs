@@ -163,6 +163,12 @@ impl ConfigFile {
     /// # Errors
     ///
     /// * If the polynomial could not be parsed
+    /// * If the polynomial is degenerate (zero or degree < 9). A zero or
+    ///   low-degree polynomial makes the Rabin rolling hash misbehave: the
+    ///   reduction shift `degree - 8` would be `<= 0` (panic on a negative
+    ///   shift, silently wrong chunking otherwise) and a zero polynomial makes
+    ///   the polynomial reduction loop never terminate. See the closed PR #604,
+    ///   which would have added a `ChunkerPolynomial` type enforcing this on parse.
     pub fn poly(&self) -> RusticResult<u64> {
         let chunker_poly = u64::from_str_radix(&self.chunker_polynomial, 16)
             .map_err(|err| RusticError::with_source(
@@ -171,6 +177,21 @@ impl ConfigFile {
                 err)
             .attach_context("polynomial",&self.chunker_polynomial))
             ?;
+
+        // The Rabin chunker reduces with a shift of `degree - 8` and loops
+        // until the remainder's degree drops below the polynomial's. A zero
+        // polynomial (degree -1) loops forever; a degree < 9 polynomial makes
+        // the shift negative (panic) or zero (degenerate). Reject both with a
+        // clean error instead of misbehaving during backup.
+        let degree = 63 - chunker_poly.leading_zeros().cast_signed();
+        if degree < 9 {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "The chunker polynomial `{polynomial}` is invalid: its degree must be at least 9 (got {degree}). A zero or low-degree polynomial cannot be used by the Rabin chunker.",
+            )
+            .attach_context("polynomial", &self.chunker_polynomial)
+            .attach_context("degree", degree.to_string()));
+        }
 
         Ok(chunker_poly)
     }
@@ -309,5 +330,62 @@ impl FromStr for Chunker {
                 "only ``rabin`` and ``fixed_size`` are valid chunkers",
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config_with_poly(poly_hex: &str) -> ConfigFile {
+        let mut config = ConfigFile::default();
+        config.chunker_polynomial = poly_hex.to_string();
+        config
+    }
+
+    /// A valid degree-53 polynomial (what `random_poly` produces) is accepted.
+    #[test]
+    fn poly_accepts_valid_polynomial() {
+        let config = config_with_poly("3da3358b4dc173");
+        assert_eq!(config.poly().unwrap(), 0x003d_a335_8b4d_c173);
+    }
+
+    /// A zero polynomial is rejected (it would hang the Rabin reduction loop).
+    #[test]
+    fn poly_rejects_zero_polynomial() {
+        let config = config_with_poly("0");
+        assert!(config.poly().is_err());
+    }
+
+    /// Polynomials of degree < 9 are rejected. Degrees 0..=7 make the Rabin
+    /// reduction shift `degree - 8` negative (panic on a negative shift); degree
+    /// 8 makes it zero, which degenerates the rolling hash to a constant (every
+    /// chunk hashes the same -> no content-defined chunking). Both are rejected.
+    #[test]
+    fn poly_rejects_low_degree_polynomials() {
+        // poly of exact degree d (top bit d): (1 << d) | 1, for d in 0..=8.
+        for degree in 0..=8u32 {
+            let poly: u64 = (1u64 << degree) | 1;
+            let config = config_with_poly(&format!("{poly:x}"));
+            assert!(
+                config.poly().is_err(),
+                "degree {degree} polynomial {poly:#x} must be rejected"
+            );
+        }
+    }
+
+    /// The smallest accepted degree (9) is accepted.
+    #[test]
+    fn poly_accepts_minimum_degree() {
+        // degree 9: (1 << 9) | 1 = 0x201
+        let config = config_with_poly("201");
+        assert_eq!(config.poly().unwrap(), 0x201);
+    }
+
+    /// A non-hex polynomial still fails to parse (unchanged behavior).
+    #[test]
+    fn poly_rejects_non_hex() {
+        let config = config_with_poly("not_hex");
+        assert!(config.poly().is_err());
     }
 }
