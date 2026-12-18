@@ -686,6 +686,17 @@ fn restore_contents<S: Open>(
                                 .expect("convert from u32 to usize should not fail!");
                             let end = usize::try_from(bl.offset + bl.length - offset)
                                 .expect("convert from u32 to usize should not fail!");
+                            // a backend may deliver fewer bytes than requested
+                            // (short/torn read, lying range response): a later
+                            // blob's slice would run past the returned length and
+                            // panic - report it instead
+                            if read_data.len() < end {
+                                fail(RusticError::new(
+                                    ErrorKind::Repository,
+                                    format!("pack `{pack_id}` returned truncated data for blob at offset {start}: expected at least {end} bytes, got {}", read_data.len()),
+                                ));
+                                return;
+                            }
                             match be.read_encrypted_from_partial(
                                 &read_data[start..end],
                                 bl.uncompressed_length,

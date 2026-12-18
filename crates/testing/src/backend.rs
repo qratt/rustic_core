@@ -18,6 +18,12 @@ pub mod in_memory_backend {
         map: RwLock<EnumMap<FileType, BTreeMap<Id, Bytes>>>,
         is_cold: bool,
         warm: RwLock<EnumMap<FileType, BTreeSet<Id>>>,
+        /// When set, drop the last `k` bytes of every `FileType::Pack`
+        /// `read_partial` result whose requested length is at least `min_len`
+        /// (a backend truncating the tail of a coalesced pack read). Earlier
+        /// blobs still decrypt; a later blob's slice runs past the returned
+        /// length — the faithful short-read shape for the restore/check guards.
+        truncate_pack_read: Option<(usize, usize)>,
     }
 
     impl Clone for InMemoryBackend {
@@ -28,6 +34,7 @@ pub mod in_memory_backend {
                 map: RwLock::new(EnumMap::from_fn(|tpe| inner_map[tpe].clone())),
                 is_cold: self.is_cold,
                 warm: RwLock::new(EnumMap::from_fn(|tpe| inner_warm[tpe].clone())),
+                truncate_pack_read: self.truncate_pack_read,
             }
         }
     }
@@ -40,6 +47,7 @@ pub mod in_memory_backend {
                 map: RwLock::new(EnumMap::from_fn(|_| BTreeMap::new())),
                 is_cold: false,
                 warm: RwLock::new(EnumMap::from_fn(|_| BTreeSet::new())),
+                truncate_pack_read: None,
             }
         }
 
@@ -50,7 +58,19 @@ pub mod in_memory_backend {
                 map: RwLock::new(EnumMap::from_fn(|_| BTreeMap::new())),
                 is_cold: true,
                 warm: RwLock::new(EnumMap::from_fn(|_| BTreeSet::new())),
+                truncate_pack_read: None,
             }
+        }
+
+        /// Short-read injection on coalesced pack reads: drop the last `k`
+        /// bytes of every `FileType::Pack` `read_partial` result whose requested
+        /// length is at least `min_len` (so small metadata reads pass through
+        /// and only the large coalesced data read is truncated — the REST
+        /// `short-range` fault shape).
+        #[must_use]
+        pub fn with_truncated_large_pack_reads(mut self, min_len: usize, k: usize) -> Self {
+            self.truncate_pack_read = Some((min_len, k));
+            self
         }
     }
 
@@ -115,10 +135,18 @@ pub mod in_memory_backend {
                 .attach_context("tpe", tpe.to_string())
                 .attach_context("id", id.to_string()));
             }
-            Ok(
-                self.map.read().unwrap()[tpe][id]
-                    .slice(offset as usize..(offset + length) as usize),
-            )
+            let bytes = self.map.read().unwrap()[tpe][id]
+                .slice(offset as usize..(offset + length) as usize);
+            // short-read injection: a backend truncating the tail of a large
+            // (coalesced) pack read, leaving small metadata reads intact
+            if tpe == FileType::Pack
+                && let Some((min_len, k)) = self.truncate_pack_read
+                && (length as usize) >= min_len
+            {
+                let keep = bytes.len().saturating_sub(k);
+                return Ok(bytes.slice(0..keep));
+            }
+            Ok(bytes)
         }
 
         fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
