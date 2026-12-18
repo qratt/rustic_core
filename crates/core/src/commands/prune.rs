@@ -1397,7 +1397,7 @@ impl PackInfo {
             let length = blob.location.length;
             match used_ids[blob.tpe].get_mut(&blob.id) {
                 None | Some(0) => {
-                    pi.unused_size += length;
+                    pi.unused_size = pi.unused_size.saturating_add(length);
                     pi.unused_blobs += 1;
                 }
                 Some(count) => {
@@ -1405,12 +1405,12 @@ impl PackInfo {
                     *count -= 1;
                     if *count == 0 {
                         // blob is actually needed
-                        pi.used_size += length;
+                        pi.used_size = pi.used_size.saturating_add(length);
                         pi.used_blobs += 1;
                         return true; // break the search
                     }
                     // blob is not needed
-                    pi.unused_size += length;
+                    pi.unused_size = pi.unused_size.saturating_add(length);
                     pi.unused_blobs += 1;
                 }
             }
@@ -1425,9 +1425,9 @@ impl PackInfo {
                     None | Some(0) => {} // already correctly marked
                     Some(count) => {
                         // remark blob as used
-                        pi.unused_size -= blob.location.length;
+                        pi.unused_size = pi.unused_size.saturating_sub(blob.location.length);
                         pi.unused_blobs -= 1;
-                        pi.used_size += blob.location.length;
+                        pi.used_size = pi.used_size.saturating_add(blob.location.length);
                         pi.used_blobs += 1;
                         *count = 0; // count = 0 indicates to other packs that the blob is not needed anymore.
                     }
@@ -1437,12 +1437,12 @@ impl PackInfo {
             for blob in &pack.blobs[first_needed + 1..] {
                 match used_ids[blob.tpe].get_mut(&blob.id) {
                     None | Some(0) => {
-                        pi.unused_size += blob.location.length;
+                        pi.unused_size = pi.unused_size.saturating_add(blob.location.length);
                         pi.unused_blobs += 1;
                     }
                     Some(count) => {
                         // blob is used in this pack
-                        pi.used_size += blob.location.length;
+                        pi.used_size = pi.used_size.saturating_add(blob.location.length);
                         pi.used_blobs += 1;
                         *count = 0; // count = 0 indicates to other packs that the blob is not needed anymore.
                     }
@@ -1606,5 +1606,49 @@ mod tests {
 
         collect_used_node_blobs([node], &mut ids);
         assert!(ids[BlobType::Tree].contains_key(&BlobId::from(*tree_id)));
+    }
+
+    #[test]
+    fn test_pack_info_used_size_overflow_does_not_panic() {
+        // A crafted index can list blobs whose lengths sum past `u32::MAX`.
+        // `PackInfo::from_pack` accumulated `used_size += blob.location.length`
+        // in `u32`, overflowing (debug panic / release wrap). It must saturate
+        // instead of panicking.
+        use crate::blob::BlobLocation;
+        use std::str::FromStr;
+
+        let id1 =
+            BlobId::from_str("0000000000000000000000000000000000000000000000000000000000000001")
+                .unwrap();
+        let id2 =
+            BlobId::from_str("0000000000000000000000000000000000000000000000000000000000000002")
+                .unwrap();
+        let half = u32::MAX / 2 + 1; // two of these sum past u32::MAX
+        let blob = |id: BlobId, length: u32| IndexBlob {
+            id,
+            tpe: BlobType::Data,
+            location: BlobLocation {
+                offset: 0,
+                length,
+                uncompressed_length: None,
+            },
+        };
+        let pack = PrunePack {
+            id: PackId::default(),
+            blob_type: BlobType::Data,
+            size: u32::MAX,
+            mark: IndexMarkType::None,
+            to_do: PackToDo::Keep,
+            time: None,
+            blobs: vec![blob(id1, half), blob(id2, half)],
+            index_num: 0,
+        };
+        let mut used_ids = BTreeMap::new();
+        used_ids.insert(id1, 1u8);
+        used_ids.insert(id2, 1u8);
+
+        let pi = PackInfo::from_pack(&pack, &mut used_ids);
+        // saturates to u32::MAX rather than panicking
+        assert_eq!(pi.used_size, u32::MAX);
     }
 }
