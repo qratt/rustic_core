@@ -148,6 +148,18 @@ impl FromStr for ReadSubsetOption {
 
             Self::Percentage(percentage)
         } else if let Some((n, m)) = s.split_once('/') {
+            // `n/0` would divide by zero in parse_n_m's `n % m`; reject it as
+            // a clean InvalidInput error instead of panicking.
+            if m == "0" {
+                return Err(
+                    RusticError::new(
+                        ErrorKind::InvalidInput,
+                        "Error parsing 'n/m' from value `{value}` for ReadSubset option. The denominator must not be zero. Allowed values: 'all', 'x%', 'n/m' or a size.",
+                    )
+                    .attach_context("value", s)
+                    .attach_context("n/m", format!("{n}/{m}")),
+                );
+            }
             let now = ZonedDateTime::now();
             let subset = parse_n_m(&now, n, m).map_err(
                 |err|
@@ -1144,5 +1156,18 @@ mod tests {
         run_with("5/5");
 
         assert!(all_packs.is_empty());
+    }
+
+    #[test]
+    fn test_read_subset_zero_denominator_is_error() {
+        // `--read-data-subset=N/0` must be a clean InvalidInput error, not a
+        // division-by-zero panic in parse_n_m's `n % m`.
+        let result: Result<ReadSubsetOption, _> = "5/0".parse();
+        assert!(result.is_err(), "N/0 must error, got {:?}", result);
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("read-data-subset") || msg.contains("ReadSubset") || msg.contains("n/m"),
+            "error should mention the subset option, got: {msg}"
+        );
     }
 }
