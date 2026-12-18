@@ -20,6 +20,9 @@ pub enum PackFileErrorKind {
     ReadingBinaryRepresentationFailed(binrw::Error),
     /// Failed writing binary representation of the pack header: `{0:?}`
     WritingBinaryRepresentationFailed(binrw::Error),
+    /// The sum of the blob lengths in a pack header exceeds the maximum
+    /// representable offset (`u32::MAX`): a crafted/corrupted header.
+    OffsetOverflow,
 }
 
 pub(crate) type PackFileResult<T> = Result<T, PackFileErrorKind>;
@@ -235,7 +238,9 @@ impl PackHeader {
                 Err(err) if err.is_eof() => break,
                 Err(err) => return Err(PackFileErrorKind::ReadingBinaryRepresentationFailed(err)),
             };
-            offset += blob.location.length;
+            offset = offset
+                .checked_add(blob.location.length)
+                .ok_or(PackFileErrorKind::OffsetOverflow)?;
             blobs.push(blob);
         }
         Ok(Self(blobs))
@@ -394,5 +399,49 @@ impl<'a> PackHeaderRef<'a> {
                 .map_err(PackFileErrorKind::WritingBinaryRepresentationFailed)?;
         }
         Ok(writer.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Craft a single `Data` header entry (magic 0): magic(1) + len(4 LE) +
+    /// id(32). `len` is the compressed blob length within the pack.
+    fn data_entry(len: u32) -> Vec<u8> {
+        let mut v = Vec::with_capacity(37);
+        v.push(0u8); // magic: Data
+        v.extend_from_slice(&len.to_le_bytes());
+        v.extend_from_slice(&[0xAB; 32]); // id
+        v
+    }
+
+    /// `from_binary` accumulates `offset += blob.location.length` in `u32`. A
+    /// crafted header whose entry lengths sum past `u32::MAX` overflows that
+    /// accumulation: a panic on debug builds, a wrapped (wrong) offset on
+    /// release. The parse must reject such a header instead of misbehaving.
+    #[test]
+    fn from_binary_rejects_offset_overflow() {
+        // Two Data entries each claiming len = u32::MAX: the second entry's
+        // offset (0 + u32::MAX) plus its own length overflows u32.
+        let mut header = data_entry(u32::MAX);
+        header.extend_from_slice(&data_entry(u32::MAX));
+        let result = PackHeader::from_binary(&header);
+        // Must not panic; must report an error (the offset overflowed).
+        assert!(
+            result.is_err(),
+            "from_binary must reject an offset-overflowing header, got Ok"
+        );
+    }
+
+    /// A header with ordinary (small) entry lengths still parses (the overflow
+    /// guard does not over-reject valid headers).
+    #[test]
+    fn from_binary_accepts_valid_header() {
+        let mut header = data_entry(1000);
+        header.extend_from_slice(&data_entry(2000));
+        let result = PackHeader::from_binary(&header);
+        assert!(result.is_ok(), "a valid header must parse: {result:?}");
+        assert_eq!(result.unwrap().0.len(), 2);
     }
 }
