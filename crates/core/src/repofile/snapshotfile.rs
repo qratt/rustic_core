@@ -713,19 +713,23 @@ impl SnapshotFile {
                 Self::fill_missing(be, Vec::new(), all_ids.as_slice(), |_| true, p)
             }
             Some(max_n) => {
-                let ids: BTreeMap<_, _> = requests
-                    .ids
-                    .iter()
-                    .enumerate()
-                    .map(|(num, r)| (r, num))
-                    .collect();
-                let mut vec_ids = vec![Self::default(); ids.len()];
+                // One slot per Id *request* (not per unique id): the result
+                // mapping consumes one id per request, so duplicate ids must
+                // map to multiple slots. A deduplicating map would size
+                // `vec_ids` too small and index out of bounds below.
+                let mut ids: BTreeMap<_, Vec<_>> = BTreeMap::new();
+                for (num, r) in requests.ids.iter().enumerate() {
+                    ids.entry(r).or_default().push(num);
+                }
+                let mut vec_ids = vec![Self::default(); requests.ids.len()];
                 let mut ids_starts_with = FindUniqueResults::new(&requests.starts_with);
 
                 // search for id names while iterating snapshots to get latest ones
                 let iter = Self::iter_all_from_backend(be, predicate, p)?.inspect(|sn| {
                     if let Some(idx) = ids.get(&sn.id) {
-                        vec_ids[*idx] = sn.clone();
+                        for idx in idx {
+                            vec_ids[*idx] = sn.clone();
+                        }
                     }
                     ids_starts_with.add_item(
                         sn.clone(),
@@ -1566,6 +1570,32 @@ mod tests {
         .unwrap();
         let ids: Vec<_> = snaps.iter().map(|sn| *sn.id).collect();
         assert_eq!(ids, vec![id3, id1, id3]);
+    }
+
+    #[test]
+    fn test_snapshot_file_from_strs_duplicate_id_with_latest() {
+        let p = Progress::new(NoProgress);
+        let (be, [id1, id2, _id3]) = setup_mock_backend();
+
+        // A duplicate full id combined with `latest~N` must resolve
+        // consistently with the no-`latest` path, which maps one id per
+        // *request*. The old `Some(max_n)` path deduplicated ids via a
+        // BTreeMap, undersizing the result vector -> index out of bounds.
+        let snaps = SnapshotFile::from_strs(
+            &be,
+            &[
+                "0021223344556677001122334455667700112233445566770000000000000002",
+                "latest~1",
+                "0021223344556677001122334455667700112233445566770000000000000002",
+            ],
+            |_sn| true,
+            &p,
+        )
+        .unwrap();
+        let ids: Vec<_> = snaps.iter().map(|sn| *sn.id).collect();
+        // `latest~1` = 2nd newest snapshot = id2 (mock times: id1 < id2 < id3),
+        // so all three requests resolve to id2.
+        assert_eq!(ids, vec![id2, id2, id2]);
     }
 
     #[test]
