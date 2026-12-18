@@ -272,6 +272,21 @@ impl PackHeader {
         let offset = pack_size - read_size;
         let mut data = be.read_partial(FileType::Pack, &id, false, offset, read_size)?;
 
+        // a backend may deliver fewer bytes than requested (short/torn read,
+        // lying range response): the header-length field at the tail would be
+        // missing and `split_off(size_guess)` below would panic. Report it as a
+        // clean error; the repair caller treats an unreadable header as "remove
+        // from index".
+        if u32::try_from(data.len()).unwrap_or(u32::MAX) < read_size {
+            return Err(RusticError::new(
+                ErrorKind::Repository,
+                format!(
+                    "pack {id}: returned truncated data reading the header: expected at least {read_size} bytes, got {}",
+                    data.len()
+                ),
+            ));
+        }
+
         // get header length from the file
         let size_real = PackHeaderLength::from_binary(&data.split_off(size_guess as usize))
             .map_err(|err| {
@@ -303,6 +318,18 @@ impl PackHeader {
             let offset = pack_size - size_real - constants::LENGTH_LEN;
             be.read_partial(FileType::Pack, &id, false, offset, size_real)?
         };
+
+        // the (re-)read header can also be short (same fault): `decrypt`/
+        // `from_binary` would then read past the buffer. Report it cleanly.
+        if u32::try_from(data.len()).unwrap_or(u32::MAX) < size_real {
+            return Err(RusticError::new(
+                ErrorKind::Repository,
+                format!(
+                    "pack {id}: returned truncated data reading the header body: expected at least {size_real} bytes, got {}",
+                    data.len()
+                ),
+            ));
+        }
 
         let header = Self::from_binary(&be.decrypt(&data)?).map_err(|err| {
             RusticError::with_source(ErrorKind::Internal, "Reading pack header failed.", err)
@@ -394,5 +421,85 @@ impl<'a> PackHeaderRef<'a> {
                 .map_err(PackFileErrorKind::WritingBinaryRepresentationFailed)?;
         }
         Ok(writer.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+
+    use super::*;
+    use crate::{
+        BytesList,
+        backend::{ReadBackend, WriteBackend, decrypt::DecryptBackend},
+        crypto::aespoly1305::Key,
+    };
+
+    /// a backend that delivers fewer bytes than requested (short/torn read,
+    /// lying range response) must be reported as a clean error, not panicked on
+    struct ShortReadBackend;
+
+    impl Clone for ShortReadBackend {
+        fn clone(&self) -> Self {
+            Self
+        }
+    }
+
+    impl ReadBackend for ShortReadBackend {
+        fn location(&self) -> String {
+            "short-read-test".to_string()
+        }
+        fn list_with_size(&self, _tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
+            Ok(Vec::new())
+        }
+        fn read_full(&self, _tpe: FileType, _id: &Id) -> RusticResult<Bytes> {
+            Ok(Bytes::new())
+        }
+        fn read_partial(
+            &self,
+            _tpe: FileType,
+            _id: &Id,
+            _cacheable: bool,
+            _offset: u32,
+            length: u32,
+        ) -> RusticResult<Bytes> {
+            // deliver half of what was requested
+            Ok(Bytes::from(vec![0; length as usize / 2]))
+        }
+        fn warmup_path(&self, _tpe: FileType, _id: &Id) -> String {
+            String::new()
+        }
+    }
+
+    impl WriteBackend for ShortReadBackend {
+        fn write_bytes(
+            &self,
+            _tpe: FileType,
+            _id: &Id,
+            _cacheable: bool,
+            _content: BytesList,
+        ) -> RusticResult<()> {
+            unimplemented!("read-only test backend")
+        }
+        fn remove(&self, _tpe: FileType, _id: &Id, _cacheable: bool) -> RusticResult<()> {
+            unimplemented!("read-only test backend")
+        }
+    }
+
+    /// the header-length read (`split_off(size_guess)`) must report a short read
+    /// instead of panicking. RED on main: `split_off out of bounds`.
+    #[test]
+    fn test_pack_header_short_read_is_reported_not_panicking() {
+        let be = DecryptBackend::new(Arc::new(ShortReadBackend), Key::new());
+        let pack_id = PackId::from(Id::random());
+        // size_hint large enough that the guessed header window exceeds the
+        // (halved) returned buffer
+        let err = PackHeader::from_file(&be, pack_id, Some(1000), 2000).unwrap_err();
+        assert!(
+            err.to_string().contains("truncated data"),
+            "expected a truncated-data error, got: {err}"
+        );
     }
 }
