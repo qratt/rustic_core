@@ -40,6 +40,7 @@ mod integration {
     mod snapshots;
     mod typed_blobs;
     mod vfs;
+    mod warm_up;
     use super::*;
 }
 
