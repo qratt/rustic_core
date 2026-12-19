@@ -53,7 +53,7 @@ fn test_merge_union_and_latest_resolution(set_up_repo: Result<RepoOpen>) -> Resu
 
     let repo = repo.to_indexed_ids()?;
     let merged = repo.merge_snapshots(
-        &[snap1.clone(), snap2.clone()],
+        &[snap1, snap2.clone()],
         &last_modified_node,
         SnapshotFile::default(),
     )?;
