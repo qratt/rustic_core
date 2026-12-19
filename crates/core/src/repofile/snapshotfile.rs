@@ -1327,7 +1327,7 @@ mod tests {
             MockBackend,
             decrypt::{DecryptBackend, DecryptWriteBackend},
         },
-        crypto::{CryptoKey, aespoly1305::Key},
+        crypto::{CryptoKey, aespoly1305::Key, hasher::hash},
         progress::NoProgress,
     };
     use anyhow::Result;
@@ -1468,35 +1468,55 @@ mod tests {
         (be, [id1, id2, id3])
     }
 
-    fn setup_mock_backend_same_time(order: Vec<Id>) -> (DecryptBackend<Key>, [Id; 2]) {
+    /// Builds one content-addressed fixture set: two snapshots sharing the
+    /// exact same time (the tie `merge` creates routinely between a merged
+    /// snapshot and its latest input). The stored bytes are serialized with
+    /// distinct paths so their content hashes differ, and the map is keyed by
+    /// the content hash - the same invariant the real save path maintains
+    /// (`hash_write_full`), which any base with `read_full` id-verification
+    /// (e.g. the composition branches) enforces on read.
+    fn same_time_fixtures() -> (Key, HashMap<Id, Bytes>, [Id; 2]) {
         let key = Key::new();
-
-        let id1 = Id::from_str("0011223344556677001122334455667700112233445566770000000000000001")
-            .unwrap();
-        let id2 = Id::from_str("0021223344556677001122334455667700112233445566770000000000000002")
-            .unwrap();
-
-        // both snapshots share the exact same time: the tie `merge` creates
-        // routinely between a merged snapshot and its latest input
         let time = Timestamp::from_second(1_752_483_800)
             .unwrap()
             .to_zoned_datetime(TimeZone::UTC);
-        let snapshot_files =
-            fake_snapshot_file_with_id_time(vec![(id1, time.clone()), (id2, time)], &key);
+        let mut snapshot_files = HashMap::new();
+        let mut ids = Vec::with_capacity(2);
+        for path in ["snap-a", "snap-b"] {
+            let snapshot_file = SnapshotFile {
+                time: time.clone(),
+                paths: StringList(std::collections::BTreeSet::from([path.to_string()])),
+                ..Default::default()
+            };
+            let encrypted = Bytes::from(
+                key.encrypt_data(serde_json::to_string(&snapshot_file).unwrap().as_bytes())
+                    .unwrap(),
+            );
+            let id = hash(&encrypted);
+            ids.push(id);
+            let _ = snapshot_files.insert(id, encrypted);
+        }
+        let [id1, id2]: [Id; 2] = ids.try_into().unwrap();
+        (key, snapshot_files, [id1, id2])
+    }
 
+    /// A `DecryptBackend` over the given fixture set with the given listing
+    /// order (readdir order is arbitrary in reality).
+    fn same_time_backend(
+        key: Key,
+        snapshot_files: HashMap<Id, Bytes>,
+        order: Vec<Id>,
+    ) -> DecryptBackend<Key> {
         let mut back = MockBackend::new();
-        let _ = back.expect_list_with_size().returning(move |_| {
-            // listing order as given (readdir order is arbitrary in reality)
-            Ok(order.iter().map(|id| (*id, 0)).collect())
-        });
+        let _ = back
+            .expect_list_with_size()
+            .returning(move |_| Ok(order.iter().map(|id| (*id, 0)).collect()));
         let _ = back
             .expect_read_full()
             .returning(move |_tpe, id| Ok(snapshot_files.get(id).unwrap().clone()));
-
         let mut be = DecryptBackend::new(Arc::new(back), key);
         be.set_zstd(None);
-
-        (be, [id1, id2])
+        be
     }
 
     /// `latest` among snapshots with identical timestamps must resolve
@@ -1506,26 +1526,28 @@ mod tests {
     #[rstest]
     fn test_snapshot_file_latest_same_time_tiebreak() {
         let p = Progress::new(NoProgress);
-        let id1 = Id::from_str("0011223344556677001122334455667700112233445566770000000000000001")
-            .unwrap();
-        let id2 = Id::from_str("0021223344556677001122334455667700112233445566770000000000000002")
-            .unwrap();
+        // one fixture set (one key -> one set of content-hashed ids); both
+        // listing orders use the SAME ids, so the two orders compare the same
+        // snapshots. (`Key::new()` is random per call, so ids captured across
+        // fixture calls would never match a second call's fixtures.)
+        let (key, snapshot_files, [ida, idb]) = same_time_fixtures();
+        let (id1, id2) = if ida < idb { (ida, idb) } else { (idb, ida) };
 
-        // id2 > id1, listed second: greatest id must win
-        let (be, _) = setup_mock_backend_same_time(vec![id1, id2]);
+        // greatest id listed second: greatest id must win
+        let be = same_time_backend(key.clone(), snapshot_files.clone(), vec![id1, id2]);
         let latest = SnapshotFile::latest(&be, |_sn| true, &p).unwrap();
         assert_eq!(latest.id, SnapshotId(id2));
 
         // same snapshots, reversed listing order: greatest id must still win
-        let (be, _) = setup_mock_backend_same_time(vec![id2, id1]);
+        let be = same_time_backend(key.clone(), snapshot_files.clone(), vec![id2, id1]);
         let latest = SnapshotFile::latest(&be, |_sn| true, &p).unwrap();
         assert_eq!(latest.id, SnapshotId(id2));
 
         // latest~1 is then the other snapshot, again order-independent
-        let (be, _) = setup_mock_backend_same_time(vec![id1, id2]);
+        let be = same_time_backend(key.clone(), snapshot_files.clone(), vec![id1, id2]);
         let latest_n1 = SnapshotFile::latest_n(&be, |_sn| true, &p, 1).unwrap();
         assert_eq!(latest_n1.id, SnapshotId(id1));
-        let (be, _) = setup_mock_backend_same_time(vec![id2, id1]);
+        let be = same_time_backend(key, snapshot_files, vec![id2, id1]);
         let latest_n1 = SnapshotFile::latest_n(&be, |_sn| true, &p, 1).unwrap();
         assert_eq!(latest_n1.id, SnapshotId(id1));
     }
