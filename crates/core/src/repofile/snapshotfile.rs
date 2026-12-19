@@ -348,7 +348,8 @@ impl_repofile!(SnapshotId, FileType::Snapshot, SnapshotFile);
 ///
 /// # Note
 ///
-/// [`SnapshotFile`] implements [`Eq`], [`PartialEq`], [`Ord`], [`PartialOrd`] by comparing only the `time` field.
+/// [`SnapshotFile`] implements [`Eq`], [`PartialEq`], [`Ord`], [`PartialOrd`] by comparing the
+/// `time` field, with the snapshot `id` as deterministic tie-breaker for equal times.
 /// If you need another ordering, you have to implement that yourself.
 pub struct SnapshotFile {
     /// Timestamp of this snapshot
@@ -765,8 +766,13 @@ impl SnapshotFile {
     ) -> RusticResult<Vec<Self>> {
         let latest: Vec<_> = iter
             .into_iter()
-            // find n+1 smallest elements when sorting in decreasing time order
-            .k_smallest_by(n + 1, |s1, s2| s2.time.cmp(&s1.time))
+            // find n+1 smallest elements when sorting in decreasing time order.
+            // The id breaks ties deterministically: `merge` stamps the merged
+            // snapshot with the max input time, so a timestamp tie between the
+            // merged snapshot and its inputs is routine, not theoretical.
+            .k_smallest_by(n + 1, |s1, s2| {
+                s2.time.cmp(&s1.time).then_with(|| s2.id.cmp(&s1.id))
+            })
             .collect();
 
         if latest.len() > n {
@@ -1050,7 +1056,9 @@ impl PartialOrd for SnapshotFile {
 }
 impl Ord for SnapshotFile {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.time.cmp(&other.time)
+        self.time
+            .cmp(&other.time)
+            .then_with(|| self.id.cmp(&other.id))
     }
 }
 
@@ -1458,6 +1466,68 @@ mod tests {
         be.set_zstd(None);
 
         (be, [id1, id2, id3])
+    }
+
+    fn setup_mock_backend_same_time(order: Vec<Id>) -> (DecryptBackend<Key>, [Id; 2]) {
+        let key = Key::new();
+
+        let id1 = Id::from_str("0011223344556677001122334455667700112233445566770000000000000001")
+            .unwrap();
+        let id2 = Id::from_str("0021223344556677001122334455667700112233445566770000000000000002")
+            .unwrap();
+
+        // both snapshots share the exact same time: the tie `merge` creates
+        // routinely between a merged snapshot and its latest input
+        let time = Timestamp::from_second(1_752_483_800)
+            .unwrap()
+            .to_zoned_datetime(TimeZone::UTC);
+        let snapshot_files =
+            fake_snapshot_file_with_id_time(vec![(id1, time.clone()), (id2, time)], &key);
+
+        let mut back = MockBackend::new();
+        let _ = back.expect_list_with_size().returning(move |_| {
+            // listing order as given (readdir order is arbitrary in reality)
+            Ok(order.iter().map(|id| (*id, 0)).collect())
+        });
+        let _ = back
+            .expect_read_full()
+            .returning(move |_tpe, id| Ok(snapshot_files.get(id).unwrap().clone()));
+
+        let mut be = DecryptBackend::new(Arc::new(back), key);
+        be.set_zstd(None);
+
+        (be, [id1, id2])
+    }
+
+    /// `latest` among snapshots with identical timestamps must resolve
+    /// deterministically to the greatest snapshot id, independent of the
+    /// backend listing order. `merge` stamps the merged snapshot with the max
+    /// input time, so such ties occur routinely after every merge.
+    #[rstest]
+    fn test_snapshot_file_latest_same_time_tiebreak() {
+        let p = Progress::new(NoProgress);
+        let id1 = Id::from_str("0011223344556677001122334455667700112233445566770000000000000001")
+            .unwrap();
+        let id2 = Id::from_str("0021223344556677001122334455667700112233445566770000000000000002")
+            .unwrap();
+
+        // id2 > id1, listed second: greatest id must win
+        let (be, _) = setup_mock_backend_same_time(vec![id1, id2]);
+        let latest = SnapshotFile::latest(&be, |_sn| true, &p).unwrap();
+        assert_eq!(latest.id, SnapshotId(id2));
+
+        // same snapshots, reversed listing order: greatest id must still win
+        let (be, _) = setup_mock_backend_same_time(vec![id2, id1]);
+        let latest = SnapshotFile::latest(&be, |_sn| true, &p).unwrap();
+        assert_eq!(latest.id, SnapshotId(id2));
+
+        // latest~1 is then the other snapshot, again order-independent
+        let (be, _) = setup_mock_backend_same_time(vec![id1, id2]);
+        let latest_n1 = SnapshotFile::latest_n(&be, |_sn| true, &p, 1).unwrap();
+        assert_eq!(latest_n1.id, SnapshotId(id1));
+        let (be, _) = setup_mock_backend_same_time(vec![id2, id1]);
+        let latest_n1 = SnapshotFile::latest_n(&be, |_sn| true, &p, 1).unwrap();
+        assert_eq!(latest_n1.id, SnapshotId(id1));
     }
 
     #[rstest]
