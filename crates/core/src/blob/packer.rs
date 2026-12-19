@@ -135,10 +135,22 @@ impl PackSizer {
         let size = if self.grow_factor == 0 {
             self.default_size
         } else {
-            // The cast actually shouldn't pose any problems.
-            // `current_size` is `u64`, the maximum value is `2^64-1`.
-            // `isqrt(2^64-1) = 2^32-1` which fits into a `u32`. (@aawsome)
-            self.current_size.integer_sqrt() as u32 * self.grow_factor + self.default_size
+            // `current_size` is `u64`; `isqrt(2^64-1) = 2^32-1` fits into a
+            // `u32`, so the cast itself is fine. The multiply/add are NOT: a
+            // user-settable `grow_factor` large enough to overflow `u32` would
+            // otherwise panic (debug) or wrap (release) before the clamp below.
+            // Use checked arithmetic and saturate to the largest representable
+            // size, which the `.min(...)` clamps then bound to `size_limit` /
+            // `MAX_SIZE`.
+            let grown = self
+                .current_size
+                .integer_sqrt()
+                .try_into()
+                .unwrap_or(u32::MAX);
+            grown
+                .checked_mul(self.grow_factor)
+                .and_then(|s| s.checked_add(self.default_size))
+                .unwrap_or(u32::MAX)
         };
         size.min(self.size_limit).min(constants::MAX_SIZE)
     }
@@ -1153,6 +1165,36 @@ mod tests {
         .collect();
 
         assert_ron_snapshot!(output);
+    }
+
+    /// A user-settable `grow_factor` large enough to overflow `u32` must not
+    /// panic (debug) or wrap (release) in `pack_size()`; the checked arithmetic
+    /// saturates and the `.min(...)` clamps bound the result. RED on main:
+    /// `pack_size()` panics with "attempt to multiply with overflow".
+    #[test]
+    fn pack_size_grow_factor_overflow_does_not_panic() {
+        // grow_factor = u32::MAX: isqrt(current_size) * grow_factor overflows u32
+        // for any current_size >= 1 (isqrt >= 1).
+        let config = ConfigFile {
+            treepack_growfactor: Some(u32::MAX),
+            ..Default::default()
+        };
+        let mut ps = PackSizer::from_config(&config, BlobType::Tree, 0);
+        ps.add_size(1_000_000); // current_size = 1_000_000 -> isqrt = 1000
+        // must not panic; result is clamped to size_limit / MAX_SIZE
+        let size = ps.pack_size();
+        assert!(size <= constants::MAX_SIZE, "pack_size must stay bounded");
+
+        // a "plausible" large grow_factor that overflows once current_size grows
+        let config = ConfigFile {
+            datapack_growfactor: Some(1_000_000),
+            ..Default::default()
+        };
+        let mut ps = PackSizer::from_config(&config, BlobType::Data, 0);
+        // isqrt(1_000_000_000) = 31622; 31622 * 1_000_000 = 3.16e10 > u32::MAX
+        ps.add_size(1_000_000_000);
+        let size = ps.pack_size();
+        assert!(size <= constants::MAX_SIZE, "pack_size must stay bounded");
     }
 
     #[test]
