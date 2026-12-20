@@ -267,6 +267,9 @@ impl WriteBackend for CachedBackend {
 pub struct Cache {
     /// The path to the cache.
     path: PathBuf,
+    /// Lossy string form of `path`, captured at construction so
+    /// [`Cache::location`] cannot panic on a non-UTF8 cache directory.
+    location: String,
 }
 
 impl Cache {
@@ -329,18 +332,19 @@ impl Cache {
             .attach_context("id", id.to_string())
         })?;
 
-        Ok(Self { path })
+        Ok(Self {
+            location: path.to_string_lossy().into_owned(),
+            path,
+        })
     }
 
     /// Returns the path to the location of this [`Cache`].
     ///
-    /// # Panics
-    ///
-    /// * Panics if the path is not valid unicode.
-    // TODO: Does this need to panic? Result?
+    /// Lossy for non-UTF8 directories (no panic; the path is used for
+    /// display and log context, never for file operations).
     #[must_use]
     pub fn location(&self) -> &str {
-        self.path.to_str().unwrap()
+        &self.location
     }
 
     /// Returns the path to the directory of the given type.
@@ -656,5 +660,32 @@ impl Cache {
         })?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod location_tests {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::PathBuf};
+
+    use super::Cache;
+    use crate::repofile::configfile::RepositoryId;
+
+    /// A non-UTF8 cache directory must not panic `Cache::location`:
+    /// the lossy string form is captured at construction (audit finding
+    /// cache.rs:359/343).
+    #[test]
+    fn test_cache_location_non_utf8_no_panic() {
+        let mut raw = b"/tmp/rustic-cache-nonutf8-test-".to_vec();
+        raw.push(0xFF);
+        let path = PathBuf::from(OsString::from_vec(raw));
+        std::fs::create_dir_all(&path).expect("create non-utf8 cache dir");
+        let cache =
+            Cache::new(RepositoryId::default(), Some(path.clone())).expect("cache construction");
+        assert!(
+            cache
+                .location()
+                .starts_with("/tmp/rustic-cache-nonutf8-test-\u{FFFD}")
+        );
+        let _ = std::fs::remove_dir_all(&path);
     }
 }
