@@ -1,0 +1,21 @@
+--- crates/core/src/commands/repair/index.rs
++++ delete field blobs from struct IndexPack expression in repair_index
+@@ -179,17 +179,17 @@
+                         "error reading pack {id} (-> removing from index): {}",
+                         err.display_log()
+                     );
+                     dropped_headers.push(id);
+                 }
+             }
+             Ok(header) => {
+                 let pack = IndexPack {
+-                    blobs: header.into_blobs(),
++                     /* ~ changed by cargo-mutants ~ */
+                     id,
+                     mark: marks.get(&id).copied().unwrap_or_default(),
+                     time: times.get(&id).copied(),
+                     ..Default::default()
+                 };
+                 if !dry_run {
+                     // keep the pack's mark: losing it would cancel the
+                     // prune deletion grace period (keep_marked)

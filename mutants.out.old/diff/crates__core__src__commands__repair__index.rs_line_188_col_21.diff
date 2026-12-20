@@ -1,0 +1,21 @@
+--- crates/core/src/commands/repair/index.rs
++++ delete field id from struct IndexPack expression in repair_index
+@@ -180,17 +180,17 @@
+                         err.display_log()
+                     );
+                     dropped_headers.push(id);
+                 }
+             }
+             Ok(header) => {
+                 let pack = IndexPack {
+                     blobs: header.into_blobs(),
+-                    id,
++                     /* ~ changed by cargo-mutants ~ */
+                     mark: marks.get(&id).copied().unwrap_or_default(),
+                     time: times.get(&id).copied(),
+                     ..Default::default()
+                 };
+                 if !dry_run {
+                     // keep the pack's mark: losing it would cancel the
+                     // prune deletion grace period (keep_marked)
+                     indexer.write().unwrap().add(pack)?;

@@ -1,0 +1,21 @@
+--- crates/core/src/commands/repair/index.rs
++++ delete ! in repair_index
+@@ -131,17 +131,17 @@
+         buffers.push((new_index, changed));
+     }
+     checker.resolve_promotions(&mut buffers);
+     p.finish();
+     for ((new_index, changed), index_id) in buffers.into_iter().zip(ids) {
+         match (changed, dry_run) {
+             (true, true) => info!("would have modified index file {index_id}"),
+             (true, false) => {
+-                if !new_index.is_empty() {
++                if  /* ~ changed by cargo-mutants ~ */new_index.is_empty() {
+                     _ = be.save_file(&new_index)?;
+                 }
+                 be.remove(FileType::Index, &index_id, true)?;
+             }
+             (false, _) => {} // nothing to do
+         }
+     }
+ 

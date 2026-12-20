@@ -1,0 +1,11 @@
+crates/core/src/commands/repair/index.rs:52:34: replace == with != in repair_index
+crates/core/src/commands/repair/index.rs:116:24: replace != with == in repair_index
+crates/core/src/commands/repair/index.rs:116:56: replace == with != in repair_index
+crates/core/src/commands/repair/index.rs:120:28: replace == with != in repair_index
+crates/core/src/commands/repair/index.rs:187:21: delete field blobs from struct IndexPack expression in repair_index
+crates/core/src/commands/repair/index.rs:188:21: delete field id from struct IndexPack expression in repair_index
+crates/core/src/commands/repair/index.rs:189:21: delete field mark from struct IndexPack expression in repair_index
+crates/core/src/commands/repair/index.rs:190:21: delete field time from struct IndexPack expression in repair_index
+crates/core/src/commands/repair/index.rs:193:20: delete ! in repair_index
+crates/core/src/commands/repair/index.rs:255:9: replace PackChecker::check_pack -> (IndexFile, bool) with (Default::default(), true)
+crates/core/src/commands/repair/index.rs:255:9: replace PackChecker::check_pack -> (IndexFile, bool) with (Default::default(), false)

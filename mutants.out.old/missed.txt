@@ -1,0 +1,5 @@
+crates/core/src/commands/repair/index.rs:116:47: replace && with || in repair_index
+crates/core/src/commands/repair/index.rs:139:20: delete ! in repair_index
+crates/core/src/commands/repair/index.rs:205:17: replace && with || in repair_index
+crates/core/src/commands/repair/index.rs:205:8: delete ! in repair_index
+crates/core/src/commands/repair/index.rs:205:20: delete ! in repair_index

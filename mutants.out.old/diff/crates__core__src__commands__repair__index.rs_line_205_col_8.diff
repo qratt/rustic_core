@@ -1,0 +1,21 @@
+--- crates/core/src/commands/repair/index.rs
++++ delete ! in repair_index
+@@ -197,17 +197,17 @@
+                 }
+             }
+         }
+         p.inc(1);
+     }
+     indexer.write().unwrap().finalize()?;
+     p.finish();
+ 
+-    if !dry_run && !dropped_headers.is_empty() {
++    if  /* ~ changed by cargo-mutants ~ */dry_run && !dropped_headers.is_empty() {
+         let mut ids: Vec<String> = dropped_headers.iter().map(ToString::to_string).collect();
+         let total = ids.len();
+         ids.truncate(10);
+         warn!(
+             "repair index dropped {total} pack(s) with unreadable headers from the index; \
+              snapshots or trees referencing them are now unreachable (check/restore will fail \
+              with 'blob ... is missing in index'). If the pack payloads are intact, copying to \
+              a fresh repository ('rustic copy') recovers the data. Dropped: {}{}",

@@ -1,0 +1,4 @@
+crates/core/src/commands/repair/index.rs:52:5: replace repair_index -> RusticResult<()> with RusticResult::new()
+crates/core/src/commands/repair/index.rs:52:5: replace repair_index -> RusticResult<()> with RusticResult::from_iter([()])
+crates/core/src/commands/repair/index.rs:52:5: replace repair_index -> RusticResult<()> with RusticResult::new(())
+crates/core/src/commands/repair/index.rs:52:5: replace repair_index -> RusticResult<()> with RusticResult::from(())

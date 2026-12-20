@@ -1,0 +1,21 @@
+--- crates/core/src/commands/repair/index.rs
++++ replace match guard p.mark == IndexMarkType::None with true in PackChecker::check_pack
+@@ -263,17 +263,17 @@
+                     // a pack already kept from another index file: drop.
+                     // Exception: a live entry after a marked one is kept and
+                     // promotes the id (the live entry wins, #697) - dropping
+                     // it would remove every blob of the pack from the index.
+                     Some(IndexMarkType::None) | None => {
+                         debug!("removing non-existing pack {id} from index");
+                         changed = true;
+                     }
+-                    Some(_) if p.mark == IndexMarkType::None => {
++                    Some(_) if true /* ~ changed by cargo-mutants ~ */ => {
+                         debug!("promoting live entry of pack {id} over marked one");
+                         _ = self.promoted.insert(id);
+                         new_index.add(p);
+                         changed = true;
+                     }
+                     Some(_) => {
+                         debug!("removing duplicate marked pack {id} from index");
+                         changed = true;

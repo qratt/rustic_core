@@ -1,0 +1,21 @@
+--- crates/core/src/commands/repair/index.rs
++++ delete ! in repair_index
+@@ -185,17 +185,17 @@
+             Ok(header) => {
+                 let pack = IndexPack {
+                     blobs: header.into_blobs(),
+                     id,
+                     mark: marks.get(&id).copied().unwrap_or_default(),
+                     time: times.get(&id).copied(),
+                     ..Default::default()
+                 };
+-                if !dry_run {
++                if  /* ~ changed by cargo-mutants ~ */dry_run {
+                     // keep the pack's mark: losing it would cancel the
+                     // prune deletion grace period (keep_marked)
+                     indexer.write().unwrap().add(pack)?;
+                 }
+             }
+         }
+         p.inc(1);
+     }
