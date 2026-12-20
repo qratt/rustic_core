@@ -663,7 +663,19 @@ impl SnapshotFile {
         match string.parse()? {
             SnapshotRequest::Latest(n) => Self::latest_n(be, predicate, p, n),
             SnapshotRequest::StartsWith(id) => Self::from_id(be, &id),
-            SnapshotRequest::Id(id) => Self::from_backend(be, &id),
+            SnapshotRequest::Id(id) => Self::from_backend(be, &id).map_err(|err| {
+                // a missing snapshot file must surface as the clear id error
+                // instead of the generic backend read failure (exp203)
+                let not_found = std::error::Error::source(&err)
+                    .and_then(|e| e.downcast_ref::<std::io::Error>())
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                if not_found {
+                    RusticError::new(ErrorKind::Backend, "No suitable id found for `{id}`.")
+                        .attach_context("id", id.to_hex().to_string())
+                } else {
+                    err
+                }
+            }),
         }
     }
 
@@ -708,6 +720,23 @@ impl SnapshotFile {
                 };
 
                 let ids: Vec<Id> = requests.ids.iter().map(|sn| **sn).collect();
+                if !ids.is_empty() {
+                    // A requested exact id that no longer exists must fail with
+                    // the clear id error instead of a generic backend read failure
+                    // (exp203: restoring a forgotten snapshot said "Failed to
+                    // read the contents of the file."; fill_missing maps read
+                    // failures too, for backends whose list and read disagree)
+                    let existing_ids: Vec<Id> = be.list(FileType::Snapshot)?;
+                    for id in &ids {
+                        if !existing_ids.contains(id) {
+                            return Err(RusticError::new(
+                                ErrorKind::Backend,
+                                "No suitable id found for `{id}`.",
+                            )
+                            .attach_context("id", id.to_hex().to_string()));
+                        }
+                    }
+                }
                 let all_ids = requests.map_results(&[], ids_starts_with, ids);
 
                 Self::fill_missing(be, Vec::new(), all_ids.as_slice(), |_| true, p)
@@ -720,12 +749,14 @@ impl SnapshotFile {
                     .map(|(num, r)| (r, num))
                     .collect();
                 let mut vec_ids = vec![Self::default(); ids.len()];
+                let mut found_ids = vec![false; ids.len()];
                 let mut ids_starts_with = FindUniqueResults::new(&requests.starts_with);
 
                 // search for id names while iterating snapshots to get latest ones
                 let iter = Self::iter_all_from_backend(be, predicate, p)?.inspect(|sn| {
                     if let Some(idx) = ids.get(&sn.id) {
                         vec_ids[*idx] = sn.clone();
+                        found_ids[*idx] = true;
                     }
                     ids_starts_with.add_item(
                         sn.clone(),
@@ -735,6 +766,15 @@ impl SnapshotFile {
                 });
                 let latest = Self::latest_n_from_iter(max_n, iter)?;
                 let vec_ids_starts_with = ids_starts_with.assert_found(&requests.starts_with)?;
+                for (num, found) in found_ids.iter().enumerate() {
+                    if !found {
+                        return Err(RusticError::new(
+                            ErrorKind::Backend,
+                            "No suitable id found for `{id}`.",
+                        )
+                        .attach_context("id", requests.ids[num].to_hex().to_string()));
+                    }
+                }
                 Ok(requests.map_results(&latest, vec_ids_starts_with, vec_ids))
             }
         }
@@ -873,8 +913,23 @@ impl SnapshotFile {
             .map(|id| SnapshotId::from(*id))
             .filter(|id| !snaps.contains_key(id))
             .collect();
-        for res in be.stream_list::<Self>(missing_ids, p)? {
-            let (id, snap) = res?;
+        p.set_length(missing_ids.len());
+        for id in missing_ids {
+            let snap = be.get_file::<Self>(&id).map_err(|err| {
+                // a missing snapshot file must surface as the clear id error
+                // instead of the generic backend read failure; also covers
+                // ids removed between listing and reading (exp203/exp206)
+                let not_found = std::error::Error::source(&err)
+                    .and_then(|e| e.downcast_ref::<std::io::Error>())
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                if not_found {
+                    RusticError::new(ErrorKind::Backend, "No suitable id found for `{id}`.")
+                        .attach_context("id", id.to_hex().to_string())
+                } else {
+                    err
+                }
+            })?;
+            p.inc(1);
             if filter(&snap) {
                 let _ = snaps.insert(id, snap);
             }
@@ -1363,6 +1418,31 @@ mod tests {
         let expected = StringList::from_str("abc,def")?;
         assert_eq!(snap.tags, expected);
         Ok(())
+    }
+
+    #[test]
+    fn test_fill_missing_maps_not_found_to_clear_error() {
+        // a read failure caused by a missing file must surface as the clear
+        // id error (the from_strs pre-check cannot see this when the backend
+        // list and the read disagree, e.g. concurrent forget)
+        let id = Id::random();
+        let mut mock = MockBackend::new();
+        _ = mock.expect_read_full().times(1).returning(|_, _| {
+            Err(RusticError::with_source(
+                ErrorKind::Backend,
+                "Failed to read the contents of the file. Please check the file and try again.",
+                std::io::Error::from(std::io::ErrorKind::NotFound),
+            ))
+        });
+        let be = DecryptBackend::new(Arc::new(mock), Key::new());
+        let res = SnapshotFile::fill_missing(&be, Vec::new(), &[id], |_| true, &Progress::hidden());
+        let err = res.unwrap_err();
+        let id_hex = id.to_hex().to_string();
+        assert!(
+            err.to_string()
+                .contains(&format!("No suitable id found for `{id_hex}`.")),
+            "Err is: {err}"
+        );
     }
 
     #[rstest]
