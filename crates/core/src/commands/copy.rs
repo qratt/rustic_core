@@ -14,7 +14,7 @@ use crate::{
         packer::{BlobCopier, CopyPackBlobs, PackSizer},
         tree::TreeStreamerOnce,
     },
-    error::RusticResult,
+    error::{ErrorKind, RusticError, RusticResult},
     index::{ReadIndex, indexer::Indexer},
     repofile::SnapshotFile,
     repository::{IndexedFull, IndexedIds, Open, Repository},
@@ -86,6 +86,36 @@ pub(crate) fn copy<'a, R: IndexedFull, S: IndexedIds>(
                 _ => {} // nothing to do
             }
         }
+    }
+
+    // `copy` must not silently drop blobs that a snapshot tree references but
+    // that have no index entry: doing so saves a snapshot pointing at blobs that
+    // were never copied, yielding a target that looks valid yet cannot be
+    // restored, while `copy` exits 0. An incomplete index is a reachable state
+    // (index loss, or a crash between writing a pack and saving its index); the
+    // remedy is `repair index` on the source. Validate before any destination
+    // write (TreeStreamer only reads) so no partial target is left behind.
+    let mut missing: Vec<String> = Vec::new();
+    for id in &tree_ids {
+        if index.get_tree(id).is_none() {
+            missing.push(format!("tree {id}"));
+        }
+    }
+    for id in &data_ids {
+        if index.get_data(id).is_none() {
+            missing.push(format!("data blob {id}"));
+        }
+    }
+    if !missing.is_empty() {
+        let examples: Vec<_> = missing.iter().take(5).cloned().collect();
+        return Err(RusticError::new(
+            ErrorKind::Repository,
+            format!(
+                "source repository index is incomplete: {} blob(s) referenced by the snapshot tree(s) have no index entry (e.g. {}); refusing to copy a partial snapshot. Run `rustic repair index` on the source repository first, then copy again.",
+                missing.len(),
+                examples.join(", ")
+            ),
+        ));
     }
 
     let mut data_packs = BTreeSet::new();

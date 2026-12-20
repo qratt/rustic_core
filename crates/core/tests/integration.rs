@@ -28,6 +28,7 @@ mod integration {
     mod check;
     mod chunker;
     mod copy;
+    mod copy_incomplete_index;
     mod dump;
     mod find;
     mod hotcold;
