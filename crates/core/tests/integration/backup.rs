@@ -310,6 +310,94 @@ fn test_backup_excludes_xattr_entries(set_up_repo: Result<RepoOpen>) -> Result<(
 
 #[cfg(unix)]
 #[rstest]
+fn test_backup_excludes_root_contents_when_marker_present(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    use std::ffi::OsStr;
+    use std::fs;
+
+    use rustic_core::{
+        LocalSourceFilterOptions, LsOptions, RusticResult,
+        repofile::{Metadata, Node, NodeType},
+    };
+
+    // a marker on the backup ROOT must exclude the root's contents (the walk
+    // builder does not apply the entry filter to roots themselves)
+    let tmp = tempfile::tempdir()?;
+    let base = tmp.path();
+    fs::write(base.join("keep.txt"), "keep")?;
+    fs::create_dir(base.join("sub"))?;
+    fs::write(base.join("sub").join("nested.txt"), "nested")?;
+    fs::write(base.join("marker"), "M")?;
+
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let paths = PathList::from_iter(Some(base.to_path_buf()));
+    let filter_opts =
+        LocalSourceFilterOptions::default().exclude_if_present(vec!["marker".to_string()]);
+    let opts = BackupOptions::default().ignore_filter_opts(filter_opts);
+    let snapshot = repo.backup(&opts, &paths, SnapshotFile::default())?;
+
+    let repo = repo.to_indexed_ids()?;
+    let mut root_node = Node::new_node(OsStr::new(""), NodeType::Dir, Metadata::default());
+    root_node.subtree = Some(snapshot.tree);
+    let listed = repo
+        .ls(&root_node, &LsOptions::default())?
+        .collect::<RusticResult<Vec<_>>>()?;
+    assert!(listed.is_empty(), "marked root must contribute no entries: {listed:?}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest]
+fn test_backup_excludes_subtree_when_marker_in_subdir(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::ffi::OsStr;
+    use std::fs;
+
+    use rustic_core::{
+        LocalSourceFilterOptions, LsOptions, RusticResult,
+        repofile::{Metadata, Node, NodeType},
+    };
+
+    // control: a marker inside a subdirectory excludes that subtree only
+    let tmp = tempfile::tempdir()?;
+    let base = tmp.path();
+    fs::write(base.join("keep.txt"), "keep")?;
+    fs::create_dir(base.join("sub"))?;
+    fs::write(base.join("sub").join("nested.txt"), "nested")?;
+    fs::write(base.join("sub").join("marker"), "M")?;
+
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let paths = PathList::from_iter(Some(base.to_path_buf()));
+    let filter_opts =
+        LocalSourceFilterOptions::default().exclude_if_present(vec!["marker".to_string()]);
+    let opts = BackupOptions::default().ignore_filter_opts(filter_opts);
+    let snapshot = repo.backup(&opts, &paths, SnapshotFile::default())?;
+
+    let repo = repo.to_indexed_ids()?;
+    let mut root_node = Node::new_node(OsStr::new(""), NodeType::Dir, Metadata::default());
+    root_node.subtree = Some(snapshot.tree);
+    let mut listed: Vec<PathBuf> = repo
+        .ls(&root_node, &LsOptions::default())?
+        .collect::<RusticResult<Vec<_>>>()?
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    listed.sort();
+    let kept_count = listed
+        .iter()
+        .map(|p| p.as_os_str().to_str().unwrap())
+        .filter(|n| n.ends_with("keep.txt"))
+        .count();
+    assert_eq!(kept_count, 1, "expected exactly one keep.txt: {listed:?}");
+    assert!(
+        !listed.iter().any(|p| p.as_os_str().to_string_lossy().contains("sub")),
+        "marked subdir must be excluded: {listed:?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest]
 fn test_backup_unreadable_file_sets_error_count(set_up_repo: Result<RepoOpen>) -> Result<()> {
     use std::fs::{self, File, Permissions};
     use std::os::unix::fs::PermissionsExt;
