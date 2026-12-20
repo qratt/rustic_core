@@ -200,15 +200,20 @@ where
     F: FnMut(&SnapshotFile) -> bool,
 {
     let p = dest_repo.progress_counter("finding relevant snapshots...");
-    // save snapshots in destination in BTreeSet, as we want to efficiently search within to filter out already existing snapshots before copying.
-    let snapshots_dest: BTreeSet<_> =
-        SnapshotFile::iter_all_from_backend(dest_repo.dbe(), filter, &p)?.collect();
+    // Collect the destination snapshots' ids. Dedup by snapshot id (the content hash = the
+    // snapshot's identity), NOT by `SnapshotFile`'s `Eq`/`Ord` (which compare `time` only and
+    // are meant for grouping/sorting): a destination snapshot sharing a source snapshot's
+    // `time` but with different content/id must NOT make the source "already present" (that
+    // would silently skip copying it). Matches the TUI's id-based dedup.
+    let dest_ids: BTreeSet<_> = SnapshotFile::iter_all_from_backend(dest_repo.dbe(), filter, &p)?
+        .map(|sn| sn.id)
+        .collect();
 
     let relevant = snaps
         .iter()
         .cloned()
         .map(|sn| CopySnapshot {
-            relevant: !snapshots_dest.contains(&sn),
+            relevant: !dest_ids.contains(&sn.id),
             sn,
         })
         .collect();
