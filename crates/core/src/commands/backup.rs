@@ -337,8 +337,17 @@ pub(crate) fn backup<R: IndexedIds>(
         if let Some(command) = &opts.stdin_command {
             let src = ChildStdoutSource::new(command, path)?;
             let res = archive(repo, &opts, &src, snap, &backup_paths)?;
-            src.finish()?;
-            res
+            match src.finish() {
+                Ok(()) => res,
+                Err(err) => {
+                    // the producer failed after streaming data: do not keep a
+                    // partial snapshot as the group's latest (disk-source read
+                    // failures keep a flagged snapshot instead; a stdin partial
+                    // carries no flag, so removing it is the safe semantics)
+                    repo.delete_snapshots(&[res.id])?;
+                    return Err(err);
+                }
+            }
         } else {
             let src = StdinSource::new(path);
             archive(repo, &opts, &src, snap, &backup_paths)?
