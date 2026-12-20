@@ -101,23 +101,22 @@ fn hot_cold(tar_gz_testdata: Result<TestSource>) -> Result<()> {
     Ok(())
 }
 
-/// Regression test for the hot/cold content-verify reconciliation gap (exp102 F1).
+/// Regression tests for the hot/cold content-verify reconciliation gap (exp102 F1).
 ///
 /// A same-size corruption on the hot tier (torn write / bit-rot that preserves
-/// the length) of a content-addressed repository file (here an Index file) whose
-/// cold twin is intact was previously invisible to the hot/cold reconciliation:
-/// the size+presence gate considered the hot file present and correctly sized,
-/// so it was never re-copied and the damaged hot file survived. This test
-/// corrupts a hot Index file in place (same id, same length, different bytes),
-/// asserts the damaged hot tier is detected, repairs via
-/// `repair_hotcold_except_packs`, and asserts the hot tier is refreshed from the
-/// healthy cold tier so the file hashes to its id again.
+/// the length) of a content-addressed repository file whose cold twin is intact
+/// was previously invisible to the hot/cold reconciliation: the size+presence
+/// gate considered the hot file present and correctly sized, so it was never
+/// re-copied and the damaged hot file survived. These tests corrupt a hot file
+/// in place (same id, same length, different bytes), assert the damaged hot tier
+/// is detected, repair, and assert the hot tier is refreshed from the healthy
+/// cold tier so the file hashes to its id again.
 ///
-/// (Pack files are intentionally NOT used here: a pack id is a *structural* hash
-/// over the blob chunks plus encrypted header/trailer, not the hash of the whole
-/// stored file, so a whole-file content hash cannot validate a pack. A
-/// same-size-corrupt hot pack is detected by `check --read-data` but not
-/// recovered by any existing repair path; see the gate in `get_missing_files`.)
+/// Covers both a content-addressed metadata file (Index, via
+/// `repair_hotcold_except_packs`) and a hot **tree pack** (the actual F1 surface,
+/// via `repair_hotcold_packs`). All repository file types are content-addressed
+/// (a pack id hashes the whole stored pack), so the same whole-file hash
+/// validates both.
 #[rstest]
 fn hotcold_same_size_hot_corruption_is_repaired(tar_gz_testdata: Result<TestSource>) -> Result<()> {
     let source = tar_gz_testdata?;
@@ -139,40 +138,59 @@ fn hotcold_same_size_hot_corruption_is_repaired(tar_gz_testdata: Result<TestSour
     let _snapshot = repo.backup(&opts, &source.path_list(), SnapshotFile::default())?;
     repo.check(CheckOptions::default().read_data(true))?.is_ok()?;
 
-    // pick an Index file present on BOTH tiers (content-addressed, on hot+cold)
-    let Some(index_id) = find_index_on_both(&repo, &be_hot, &be_cold)? else {
-        // no index file to test (degenerate); nothing to corrupt
-        return Ok(());
-    };
+    // --- case 1: content-addressed metadata file (Index) ---
+    if let Some(index_id) = find_index_on_both(&repo, &be_hot, &be_cold)? {
+        let healthy = be_hot.read_full(FileType::Index, &index_id)?;
+        let mut damaged = healthy.to_vec();
+        let flip = damaged.len() / 2;
+        damaged[flip] ^= 0xFF;
+        assert_eq!(damaged.len(), healthy.len());
+        be_hot.corrupt_object(FileType::Index, &index_id, Bytes::from(damaged))?;
+        assert!(
+            !hot_is_healthy(&be_hot, FileType::Index, &index_id)?,
+            "same-size hot-tier corruption must break the content-addressed id"
+        );
+        repo.repair_hotcold_except_packs(false)?;
+        let repaired_hot = be_hot.read_full(FileType::Index, &index_id)?;
+        assert_eq!(
+            repaired_hot, healthy,
+            "repair must refresh the damaged hot index file from the healthy cold twin"
+        );
+        assert!(
+            hot_is_healthy(&be_hot, FileType::Index, &index_id)?,
+            "repaired hot index file must hash to its id again"
+        );
+    }
 
-    // capture the healthy bytes from the HOT tier (always readable; the cold
-    // tier would require warm-up), then corrupt the hot copy in place.
-    let healthy = be_hot.read_full(FileType::Index, &index_id)?;
-    let mut damaged = healthy.to_vec();
-    let flip = damaged.len() / 2;
-    damaged[flip] ^= 0xFF;
-    assert_eq!(damaged.len(), healthy.len());
-    be_hot.corrupt_object(FileType::Index, &index_id, Bytes::from(damaged))?;
-
-    // the damaged hot file no longer hashes to its id -> content-verify flags it
-    assert!(
-        !hot_is_healthy(&be_hot, FileType::Index, &index_id)?,
-        "same-size hot-tier corruption must break the content-addressed id"
-    );
-
-    // repair refreshes the damaged hot tier from the healthy cold tier
-    repo.repair_hotcold_except_packs(false)?;
-
-    // after repair the hot copy is byte-identical to the healthy copy again
-    let repaired_hot = be_hot.read_full(FileType::Index, &index_id)?;
-    assert_eq!(
-        repaired_hot, healthy,
-        "repair must refresh the damaged hot index file from the healthy cold twin"
-    );
-    assert!(
-        hot_is_healthy(&be_hot, FileType::Index, &index_id)?,
-        "repaired hot index file must hash to its id again"
-    );
+    // --- case 2: hot TREE pack (the actual F1 surface) ---
+    if let Some(tree_pack) = find_tree_pack_on_both(&repo, &be_hot, &be_cold)? {
+        let healthy = be_hot.read_full(FileType::Pack, &tree_pack)?;
+        let mut damaged = healthy.to_vec();
+        let flip = damaged.len() / 2;
+        damaged[flip] ^= 0xFF;
+        assert_eq!(damaged.len(), healthy.len());
+        be_hot.corrupt_object(FileType::Pack, &tree_pack, Bytes::from(damaged))?;
+        assert!(
+            !hot_is_healthy(&be_hot, FileType::Pack, &tree_pack)?,
+            "same-size hot tree-pack corruption must break the content-addressed id"
+        );
+        // check --read-data reads the hot tier -> must go loud
+        assert!(
+            repo.check(CheckOptions::default().read_data(true))?.is_ok().is_err(),
+            "same-size hot tree-pack corruption must be detected by check"
+        );
+        repo.repair_hotcold_packs(false)?;
+        let repaired_hot = be_hot.read_full(FileType::Pack, &tree_pack)?;
+        assert_eq!(
+            repaired_hot, healthy,
+            "repair must refresh the damaged hot tree pack from the healthy cold twin"
+        );
+        assert!(
+            hot_is_healthy(&be_hot, FileType::Pack, &tree_pack)?,
+            "repaired hot tree pack must hash to its id again"
+        );
+        repo.check(CheckOptions::default().read_data(true))?.is_ok()?;
+    }
     Ok(())
 }
 
@@ -211,6 +229,39 @@ fn find_index_on_both(
         }
     }
     Ok(hot.into_iter().find(|id| cold.contains(id)))
+}
+
+/// Return the id of a TREE pack present on both the hot and cold tier, if any.
+fn find_tree_pack_on_both(
+    repo: &Repository<IndexedIdsStatus>,
+    be_hot: &InMemoryBackend,
+    be_cold: &InMemoryBackend,
+) -> Result<Option<Id>> {
+    use rustic_core::repofile::{BlobType, IndexFile};
+    let hot: Vec<Id> = be_hot
+        .list_with_size(FileType::Pack)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let cold: Vec<Id> = be_cold
+        .list_with_size(FileType::Pack)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    for index_id in repo.list::<IndexId>()? {
+        let index = repo.get_file::<IndexFile>(&index_id)?;
+        for pack in index.packs {
+            let is_tree = pack.blobs.iter().any(|b| b.tpe == BlobType::Tree);
+            if !is_tree {
+                continue;
+            }
+            let pid: Id = *pack.id;
+            if hot.contains(&pid) && cold.contains(&pid) {
+                return Ok(Some(pid));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn backends(hot_cold: bool) -> RepositoryBackends {

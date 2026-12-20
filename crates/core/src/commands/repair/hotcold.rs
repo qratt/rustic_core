@@ -125,21 +125,17 @@ pub(crate) fn get_tree_packs<S: Open>(repo: &Repository<S>) -> RusticResult<BTre
 /// Find missing files in the hot or cold part of a repository
 ///
 /// A file counts as *missing* on one side when the other side has it but this
-/// side does not, OR (for content-addressed file types) when the hot copy's
-/// bytes no longer hash to its id — a same-size corruption on the hot tier
-/// (torn write / bit-rot) whose cold twin is intact. A damaged hot file is
-/// reported as missing on the hot side so it is re-copied from the durable cold
-/// tier; the healthy side is never overwritten.
+/// side does not, OR when the hot copy's bytes no longer hash to its id — a
+/// same-size corruption on the hot tier (torn write / bit-rot) whose cold twin
+/// is intact. A damaged hot file is reported as missing on the hot side so it is
+/// re-copied from the durable cold tier; the healthy side is never overwritten.
 ///
-/// Only the **hot** tier is content-verified, and only for content-addressed
-/// types (Index, Key, Config, Snapshot — stored under the hash of their bytes).
-/// Pack files use a *structural* id (see `check`'s `check_pack`), so a
-/// whole-file hash cannot validate them; packs keep the original size+presence
-/// gate. Note the known limitation this leaves: a same-size-corrupt hot **pack**
-/// is *detected* by `check --read-data` but is **not recovered** by any existing
-/// repair path (`repair index` rebuilds the index, not the hot pack bytes; this
-/// reconciliation skips a pack that is present with the right size). The cold
-/// tier is not read here (it would require warm-up); it is the durable source.
+/// All repository file types are content-addressed (the id is the hash of the
+/// stored bytes), including pack files — a pack id hashes the whole stored pack
+/// (its blob chunks plus the encrypted header/trailer tile the file exactly), so
+/// a whole-file hash validates a pack too. Only the **hot** tier is verified
+/// here; the cold tier is not read (it would require warm-up) and is the durable
+/// source of truth.
 ///
 /// # Returns
 ///
@@ -168,48 +164,31 @@ pub(crate) fn get_missing_files<S>(
         .collect();
     p.finish();
 
-    // Decide which common ids are healthy. Repository file types differ in how
-    // their id relates to the stored bytes:
-    //
-    // * **content-addressed types** (Index, Key, Config, Snapshot — saved via
-    //   `save_file`/`hash_write_full`): the id IS the hash of the stored
-    //   (encrypted) bytes, so a side whose bytes hash to the id is healthy. A
-    //   same-size corruption (torn write / bit-rot) is detected here and the
-    //   damaged hot tier is refreshed from the durable cold tier. This closes
-    //   the gap where the old size+presence gate considered a same-size-corrupt
-    //   hot file present and healthy, so it was never re-copied.
-    // * **pack files**: the id is a *structural* hash over the blob chunks plus
-    //   the encrypted header/trailer (see `check_pack`), NOT the hash of the
-    //   whole stored file, so a whole-file hash cannot validate a pack. Here we
-    //   keep the original size+presence gate for packs. Known limitation: a
-    //   same-size-corrupt hot pack is detected by `check --read-data` but not
-    //   recovered by any existing repair path (see the function doc).
+    // Decide which common ids are healthy. ALL repository file types are
+    // content-addressed: the id is the hash of the stored (encrypted) bytes.
+    // For content-addressed types (Index, Key, Config, Snapshot — saved via
+    // `save_file`/`hash_write_full`) and for pack files alike, a side whose
+    // bytes hash to the id is healthy. (A pack id is the hash over the whole
+    // stored pack — its blob chunks plus the encrypted header/trailer tile the
+    // file exactly — so it equals the whole-file hash; verified empirically.) A
+    // same-size corruption (torn write / bit-rot) breaks the hash and is
+    // detected here; the damaged hot tier is refreshed from the durable cold
+    // tier. This closes the gap where the old size+presence gate considered a
+    // same-size-corrupt hot file present and healthy, so it was never re-copied.
     let p = repo.progress_spinner(&format!("verifying {file_type:?} files..."));
     let mut common = BTreeSet::new();
     let mut damaged_hot: Vec<Id> = Vec::new(); // hot damaged -> copy cold->hot
-    for (id, size_hot) in &hot_files {
-        let Some(size_cold) = cold_files.get(id) else {
-            continue; // only in hot -> handled by the presence split below
-        };
-        if file_type != FileType::Pack {
-            if !is_relevant(id) {
-                continue; // not relevant -> presence split below
-            }
-            if side_is_healthy(repo_hot, file_type, id)? {
-                _ = common.insert(*id); // hot healthy -> source for cold
-            } else {
-                warn!(
-                    "content mismatch: type {file_type:?}, id: {id} (hot tier); refreshing hot from cold"
-                );
-                damaged_hot.push(*id);
-            }
-        } else if size_cold == size_hot {
-            // pack: structural id, not content-addressed -> size+presence gate
-            _ = common.insert(*id);
+    for id in hot_files.keys() {
+        if !cold_files.contains_key(id) || !is_relevant(id) {
+            continue; // not in cold, or not relevant -> presence split below
+        }
+        if side_is_healthy(repo_hot, file_type, id)? {
+            _ = common.insert(*id); // hot healthy -> source for cold
         } else {
             warn!(
-                "sizes mismatch: type {file_type:?}, id: {id}, size hot: {size_hot}, size cold: {size_cold}. Ignoring..."
+                "content mismatch: type {file_type:?}, id: {id} (hot tier); refreshing hot from cold"
             );
+            damaged_hot.push(*id);
         }
     }
     p.finish();
