@@ -33,7 +33,8 @@ use crate::{
     progress::Progress,
     repofile::{
         IndexFile, IndexPack, PackHeader, PackHeaderLength, PackHeaderRef,
-        indexfile::IndexMarkType, packfile::PackId,
+        indexfile::{IndexBlob, IndexMarkType},
+        packfile::PackId,
     },
     repository::{Open, Repository},
 };
@@ -461,7 +462,7 @@ fn check_packs<S: Open>(
     for index in be.stream_all::<IndexFile>(&p)? {
         let index = index?.1;
         index_collector.extend(index.packs.clone());
-        for p in index.all_packs() {
+        for mut p in index.all_packs() {
             let check_time = p.has_mark(); // Check if time is set for packs marked to delete
             let blob_type = p.blob_type();
             let pack_size = p.pack_size();
@@ -476,29 +477,7 @@ fn check_packs<S: Open>(
             }
 
             // check offsests in index
-            let mut expected_offset: u32 = 0;
-            let mut blobs = p.blobs;
-            blobs.sort_unstable();
-            for blob in blobs {
-                if blob.tpe != blob_type {
-                    collector.add_error(CheckError::PackBlobTypesMismatch {
-                        id: p.id,
-                        blob_id: blob.id,
-                        blob_type: blob.tpe,
-                        expected: blob_type,
-                    });
-                }
-
-                if blob.location.offset != expected_offset {
-                    collector.add_error(CheckError::PackBlobOffsetMismatch {
-                        id: p.id,
-                        blob_id: blob.id,
-                        offset: blob.location.offset,
-                        expected: expected_offset,
-                    });
-                }
-                expected_offset += blob.location.length;
-            }
+            check_pack_blob_offsets(p.id, blob_type, &mut p.blobs, collector);
         }
     }
 
@@ -515,6 +494,55 @@ fn check_packs<S: Open>(
     p.finish();
 
     Ok((index_collector, packs))
+}
+
+/// Checks the blob layout (types and offsets) of a single pack against the index.
+///
+/// The blob lengths come from the (untrusted) index file, so the offset
+/// accumulation uses checked arithmetic: a corrupted index with huge lengths
+/// must not overflow the accumulator (debug panic / release wrap -> bogus
+/// offset comparisons). On overflow the remaining blobs of the pack are not
+/// checked and a `PackBlobOffsetMismatch` error is recorded.
+fn check_pack_blob_offsets(
+    id: PackId,
+    blob_type: BlobType,
+    blobs: &mut [IndexBlob],
+    collector: &CheckResultsCollector,
+) {
+    let mut expected_offset: u32 = 0;
+    blobs.sort_unstable();
+    for blob in blobs.iter().copied() {
+        if blob.tpe != blob_type {
+            collector.add_error(CheckError::PackBlobTypesMismatch {
+                id,
+                blob_id: blob.id,
+                blob_type: blob.tpe,
+                expected: blob_type,
+            });
+        }
+
+        if blob.location.offset != expected_offset {
+            collector.add_error(CheckError::PackBlobOffsetMismatch {
+                id,
+                blob_id: blob.id,
+                offset: blob.location.offset,
+                expected: expected_offset,
+            });
+        }
+        // checked: index blob lengths come from the (untrusted) index file;
+        // a corrupted index must not overflow the accumulator.
+        if let Some(next) = expected_offset.checked_add(blob.location.length) {
+            expected_offset = next;
+        } else {
+            collector.add_error(CheckError::PackBlobOffsetMismatch {
+                id,
+                blob_id: blob.id,
+                offset: blob.location.offset,
+                expected: expected_offset,
+            });
+            break;
+        }
+    }
 }
 
 // TODO: Add documentation
@@ -1027,6 +1055,7 @@ impl CheckResultsCollector {
 
 #[cfg(test)]
 mod tests {
+    use crate::blob::BlobLocation;
     use crate::repofile::RusticTime;
 
     use super::*;
@@ -1144,5 +1173,51 @@ mod tests {
         run_with("5/5");
 
         assert!(all_packs.is_empty());
+    }
+
+    /// Regression test: `check_pack_blob_offsets` must not overflow the offset
+    /// accumulator on a corrupted index with huge blob lengths.
+    ///
+    /// The blob lengths come from the (untrusted) index file. Before the fix the
+    /// accumulation used plain `+=`, which overflows u32 on crafted lengths:
+    /// debug builds panic (`attempt to add with overflow`), release builds wrap
+    /// to a wrong offset. The fix uses `checked_add` and records a
+    /// `PackBlobOffsetMismatch` error instead.
+    #[test]
+    fn test_check_pack_blob_offsets_overflow_no_panic() {
+        let id = PackId::from(Id::default());
+        let collector = CheckResultsCollector::default();
+        // Two blobs whose lengths sum to > u32::MAX.
+        let mut blobs = vec![
+            IndexBlob {
+                id: BlobId::from(Id::default()),
+                tpe: BlobType::Data,
+                location: BlobLocation {
+                    offset: 0,
+                    length: u32::MAX / 2 + 1,
+                    uncompressed_length: None,
+                },
+            },
+            IndexBlob {
+                id: BlobId::from(Id::default()),
+                tpe: BlobType::Data,
+                location: BlobLocation {
+                    offset: u32::MAX / 2 + 1,
+                    length: u32::MAX / 2 + 1,
+                    uncompressed_length: None,
+                },
+            },
+        ];
+        // Must not panic.
+        check_pack_blob_offsets(id, BlobType::Data, &mut blobs, &collector);
+        let results = collector.into_check_results();
+        // The overflow is recorded as an error (PackBlobOffsetMismatch).
+        assert!(
+            results
+                .0
+                .iter()
+                .any(|(level, _)| matches!(level, CheckErrorLevel::Error)),
+            "overflow must be recorded as a check error, got {results:?}"
+        );
     }
 }
