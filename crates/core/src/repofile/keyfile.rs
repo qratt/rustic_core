@@ -410,42 +410,45 @@ pub(crate) fn key_from_backend<B: ReadBackend>(
     KeyFile::from_backend(be, id)?.key_from_password(passwd)
 }
 
-/// Find a [`KeyFile`] in the backend that fits to the given password and return the contained key.
-/// If a key hint is given, only this key is tested.
-/// This is recommended for a large number of keys.
+/// Find all [`KeyFile`]s in the backend that fit to the given password and return
+/// the keys they contain.
+///
+/// A repository may hold stray key files (e.g. left by an interrupted `init`) that
+/// unwrap with the password but wrap a different master key; callers that also hold
+/// the config must pick the key that actually decrypts it instead of trusting the
+/// first key the password unwraps.
 ///
 /// # Arguments
 ///
 /// * `be` - The backend to use
 /// * `passwd` - The password to use
-/// * `hint` - The key hint to use
 ///
 /// # Errors
 ///
+/// * If listing fails, or a key file fails to load with a non-password error
 /// * If no suitable key was found
 ///
 /// # Returns
 ///
-/// The found key
-pub(crate) fn find_key_in_backend<B: ReadBackend>(
+/// Every key unwrapped by the password
+pub(crate) fn find_keys_in_backend<B: ReadBackend>(
     be: &B,
     passwd: &impl AsRef<[u8]>,
-    hint: Option<&KeyId>,
-) -> RusticResult<(Key, KeyId)> {
-    if let Some(id) = hint {
-        Ok((key_from_backend(be, id, passwd)?, *id))
-    } else {
-        for id in be.list(FileType::Key)? {
-            match key_from_backend(be, &id.into(), passwd) {
-                Ok(key) => return Ok((key, KeyId(id))),
-                Err(err) if err.is_code("C001") => {}
-                Err(err) => return Err(err),
-            }
+) -> RusticResult<Vec<(Key, KeyId)>> {
+    let mut keys = Vec::new();
+    for id in be.list(FileType::Key)? {
+        match key_from_backend(be, &id.into(), passwd) {
+            Ok(key) => keys.push((key, KeyId(id))),
+            Err(err) if err.is_code("C001") => {}
+            Err(err) => return Err(err),
         }
-
-        Err(RusticError::new(
+    }
+    if keys.is_empty() {
+        return Err(RusticError::new(
             ErrorKind::Credentials,
             "The password that has been entered, seems to be incorrect. No suitable key found for the given password. Please check your password and try again.",
-        ).attach_error_code("C002"))
+        )
+        .attach_error_code("C002"));
     }
+    Ok(keys)
 }
