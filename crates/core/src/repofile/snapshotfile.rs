@@ -766,7 +766,7 @@ impl SnapshotFile {
         let latest: Vec<_> = iter
             .into_iter()
             // find n+1 smallest elements when sorting in decreasing time order
-            .k_smallest_by(n + 1, |s1, s2| s2.time.cmp(&s1.time))
+            .k_smallest_by(n.saturating_add(1), |s1, s2| s2.time.cmp(&s1.time))
             .collect();
 
         if latest.len() > n {
@@ -1629,5 +1629,27 @@ mod tests {
 
         let decoded: SnapshotSummary = serde_json::from_value(json).unwrap();
         assert_eq!(decoded.error_count, 3);
+    }
+
+    /// `latest~N` with `N` near `usize::MAX` must not overflow `n + 1` in
+    /// `latest_n_from_iter` (panic on debug, wrap on release). It must return a
+    /// clean error instead.
+    #[test]
+    fn latest_n_huge_index_does_not_overflow() {
+        let p = Progress::new(NoProgress);
+        let (be, [_id1, _id2, _id3]) = setup_mock_backend();
+        let huge = usize::MAX.to_string();
+        let request = format!("latest~{huge}");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            SnapshotFile::from_strs(&be, &[request.as_str()], |_sn| true, &p)
+        }));
+        assert!(
+            result.is_ok(),
+            "latest~{huge} must not panic (n + 1 overflow)"
+        );
+        assert!(
+            result.unwrap().is_err(),
+            "latest~{huge} must be a clean error (not enough snapshots)"
+        );
     }
 }
