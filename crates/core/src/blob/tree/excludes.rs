@@ -50,12 +50,11 @@ impl Excludes {
         for g in &self.globs {
             _ = override_builder.add(g).map_err(|err| {
                 RusticError::with_source(
-                    ErrorKind::Internal,
+                    ErrorKind::InvalidInput,
                     "Failed to add glob pattern `{glob}` to override builder.",
                     err,
                 )
                 .attach_context("glob", g)
-                .ask_report()
             })?;
         }
 
@@ -63,23 +62,21 @@ impl Excludes {
             for line in std::fs::read_to_string(file)
                 .map_err(|err| {
                     RusticError::with_source(
-                        ErrorKind::Internal,
+                        ErrorKind::InvalidInput,
                         "Failed to read string from glob file `{glob_file}` ",
                         err,
                     )
                     .attach_context("glob_file", file)
-                    .ask_report()
                 })?
                 .lines()
             {
                 _ = override_builder.add(line).map_err(|err| {
                     RusticError::with_source(
-                        ErrorKind::Internal,
+                        ErrorKind::InvalidInput,
                         "Failed to add glob pattern line `{glob_pattern_line}` to override builder.",
                         err,
                     )
                     .attach_context("glob_pattern_line", line.to_string())
-                    .ask_report()
                 })?;
             }
         }
@@ -95,12 +92,11 @@ impl Excludes {
         for g in &self.iglobs {
             _ = override_builder.add(g).map_err(|err| {
                 RusticError::with_source(
-                    ErrorKind::Internal,
+                    ErrorKind::InvalidInput,
                     "Failed to add iglob pattern `{iglob}` to override builder.",
                     err,
                 )
                 .attach_context("iglob", g)
-                .ask_report()
             })?;
         }
 
@@ -108,23 +104,21 @@ impl Excludes {
             for line in std::fs::read_to_string(file)
                 .map_err(|err| {
                     RusticError::with_source(
-                        ErrorKind::Internal,
+                        ErrorKind::InvalidInput,
                         "Failed to read string from iglob file `{iglob_file}`",
                         err,
                     )
                     .attach_context("iglob_file", file)
-                    .ask_report()
                 })?
                 .lines()
             {
                 _ = override_builder.add(line).map_err(|err| {
                     RusticError::with_source(
-                        ErrorKind::Internal,
+                        ErrorKind::InvalidInput,
                         "Failed to add iglob pattern line `{iglob_pattern_line}` to override builder.",
                         err,
                     )
                     .attach_context("iglob_pattern_line", line.to_string())
-                    .ask_report()
                 })?;
             }
         }
@@ -137,5 +131,43 @@ impl Excludes {
             .ask_report()
         })?;
         Ok(overrides)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_glob_pattern_is_user_input_error() {
+        let err = Excludes {
+            globs: vec!["[".into()],
+            ..Default::default()
+        }
+        .as_override()
+        .unwrap_err();
+        assert!(format!("{err}").contains("invalid user input"));
+        assert!(!format!("{err}").contains("report it"));
+    }
+
+    #[test]
+    fn missing_glob_file_is_user_input_error() {
+        let err = Excludes {
+            glob_files: vec!["/definitely-missing-glob-file.xyz".into()],
+            ..Default::default()
+        }
+        .as_override()
+        .unwrap_err();
+        assert!(format!("{err}").contains("invalid user input"));
+        assert!(!format!("{err}").contains("report it"));
+    }
+
+    #[test]
+    fn valid_globs_build() {
+        let ex = Excludes {
+            globs: vec!["*.log".into(), "!*.txt".into()],
+            ..Default::default()
+        };
+        assert!(ex.as_override().is_ok());
     }
 }
