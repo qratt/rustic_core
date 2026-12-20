@@ -367,16 +367,26 @@ impl<'a> PackHeaderRef<'a> {
     #[must_use]
     pub(crate) fn size(&self) -> u32 {
         self.0.iter().fold(constants::COMP_OVERHEAD, |acc, blob| {
-            acc + HeaderEntry::from_blob(blob).length()
+            acc.saturating_add(HeaderEntry::from_blob(blob).length())
         })
     }
 
     /// Calculate the pack size from the contained blobs
+    ///
+    /// # Note
+    ///
+    /// Uses saturating addition: a crafted/corrupted index whose blob lengths
+    /// sum past `u32::MAX` would otherwise overflow (panic on debug, wrap on
+    /// release). Saturating keeps the value bounded; the offset check in
+    /// `check` still reports such an index as corruption.
     #[must_use]
     pub(crate) fn pack_size(&self) -> u32 {
         self.0.iter().fold(
             constants::COMP_OVERHEAD + constants::LENGTH_LEN,
-            |acc, blob| acc + blob.location.length + HeaderEntry::from_blob(blob).length(),
+            |acc, blob| {
+                acc.saturating_add(blob.location.length)
+                    .saturating_add(HeaderEntry::from_blob(blob).length())
+            },
         )
     }
 

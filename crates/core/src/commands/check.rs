@@ -497,7 +497,20 @@ fn check_packs<S: Open>(
                         expected: expected_offset,
                     });
                 }
-                expected_offset += blob.location.length;
+                let Some(next) = expected_offset.checked_add(blob.location.length) else {
+                    // A crafted/corrupted index whose blob lengths sum past
+                    // u32::MAX would overflow the offset accumulation (panic
+                    // on debug, wrap on release). Report it as corruption
+                    // and stop accumulating for this pack.
+                    collector.add_error(CheckError::PackBlobOffsetOverflow {
+                        id: p.id,
+                        blob_id: blob.id,
+                        offset: blob.location.offset,
+                        length: blob.location.length,
+                    });
+                    break;
+                };
+                expected_offset = next;
             }
         }
     }
@@ -881,6 +894,15 @@ pub enum CheckError {
         offset: u32,
         expected: u32,
     },
+    /// pack {id}: blob {blob_id} offset in index: {offset}, length: {length} -
+    /// the index blob lengths sum past the maximum representable offset
+    /// (crafted/corrupted index).
+    PackBlobOffsetOverflow {
+        id: PackId,
+        blob_id: BlobId,
+        offset: u32,
+        length: u32,
+    },
     /// pack {id} not referenced in index. Don't wory, this can be a parallel backup job. Will be automatically repaired by 'prune'.
     PackNotReferenced { id: Id },
     /// hot pack {id} not referenced in index. Can be a parallel backup job. To repair: 'rustic repair index'.
@@ -1030,6 +1052,8 @@ mod tests {
     use crate::repofile::RusticTime;
 
     use super::*;
+    use crate::backend::{ReadBackend, WriteBackend};
+    use bytes::Bytes;
     use insta::assert_ron_snapshot;
     use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
     use rstest::{fixture, rstest};
@@ -1144,5 +1168,156 @@ mod tests {
         run_with("5/5");
 
         assert!(all_packs.is_empty());
+    }
+
+    /// A minimal in-memory backend for the offset-overflow test (avoids the
+    /// `rustic_testing` dual-compilation issue in lib-internal tests).
+    #[derive(Default)]
+    struct MemBackend {
+        files: std::sync::RwLock<Vec<(FileType, Id, Bytes)>>,
+    }
+
+    impl ReadBackend for MemBackend {
+        fn location(&self) -> String {
+            "mem".to_string()
+        }
+
+        fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
+            Ok(self
+                .files
+                .read()
+                .unwrap()
+                .iter()
+                .filter(|(t, _, _)| *t == tpe)
+                .map(|(_, id, b)| (*id, b.len() as u32))
+                .collect())
+        }
+
+        fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
+            self.files
+                .read()
+                .unwrap()
+                .iter()
+                .find(|(t, i, _)| *t == tpe && i == id)
+                .map(|(_, _, b)| b.clone())
+                .ok_or_else(|| RusticError::new(ErrorKind::Backend, "not found"))
+        }
+
+        fn read_partial(
+            &self,
+            tpe: FileType,
+            id: &Id,
+            _cacheable: bool,
+            offset: u32,
+            length: u32,
+        ) -> RusticResult<Bytes> {
+            let data = self.read_full(tpe, id)?;
+            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            let end = start.saturating_add(usize::try_from(length).unwrap_or(0));
+            Ok(data.slice(start..end.min(data.len())))
+        }
+
+        fn warmup_path(&self, _tpe: FileType, id: &Id) -> String {
+            id.to_hex().to_string()
+        }
+    }
+
+    impl WriteBackend for MemBackend {
+        fn write_bytes(
+            &self,
+            tpe: FileType,
+            id: &Id,
+            _cacheable: bool,
+            content: crate::backend::BytesList,
+        ) -> RusticResult<()> {
+            let mut bytes = Vec::new();
+            for chunk in content.into_vec() {
+                bytes.extend_from_slice(&chunk);
+            }
+            let mut files = self.files.write().unwrap();
+            files.retain(|(t, i, _)| !(*t == tpe && *i == *id));
+            files.push((tpe, *id, Bytes::from(bytes)));
+            Ok(())
+        }
+
+        fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {
+            self.files
+                .write()
+                .unwrap()
+                .retain(|(t, i, _)| !(*t == tpe && *i == *id));
+            Ok(())
+        }
+    }
+
+    /// A crafted/corrupted index whose blob lengths sum past `u32::MAX` must be
+    /// reported as corruption (`PackBlobOffsetOverflow`), not overflow the
+    /// offset accumulation (panic on debug, wrapped offset on release).
+    #[test]
+    fn check_reports_index_offset_overflow() {
+        use crate::backend::RepositoryBackends;
+        use crate::blob::BlobLocation;
+        use crate::commands::config::ConfigOptions;
+        use crate::commands::key::KeyOptions;
+        use crate::index::indexer::Indexer;
+        use crate::repofile::indexfile::IndexBlob;
+        use crate::repofile::keyfile::MasterKey;
+        use crate::repository::RepositoryOptions;
+        use crate::repository::credentials::Credentials;
+        use std::num::NonZeroU32;
+        use std::sync::Arc;
+
+        let be = Arc::new(MemBackend::default());
+        let backends = RepositoryBackends::new(be.clone(), None);
+        let repo = Repository::new(&RepositoryOptions::default(), &backends)
+            .unwrap()
+            .init(
+                &Credentials::Masterkey(MasterKey::new()),
+                &KeyOptions::default(),
+                &ConfigOptions::default(),
+            )
+            .unwrap();
+
+        // Craft an index pack whose two blob lengths sum past u32::MAX.
+        let blob = |offset: u32, length: u32| IndexBlob {
+            id: BlobId::from(Id::random()),
+            tpe: BlobType::Data,
+            location: BlobLocation {
+                offset,
+                length,
+                uncompressed_length: NonZeroU32::new(1),
+            },
+        };
+        let crafted = IndexPack {
+            id: PackId::from(Id::random()),
+            blobs: vec![blob(0, u32::MAX), blob(u32::MAX, 1)],
+            size: None,
+            ..Default::default()
+        };
+        let mut indexer = Indexer::new(repo.dbe().clone());
+        indexer.add(crafted).unwrap();
+        indexer.save().unwrap();
+
+        // check() streams the index from the backend, so the same repo sees the
+        // crafted index. Must not panic.
+        let results = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            repo.check(CheckOptions::default())
+        }));
+        assert!(
+            results.is_ok(),
+            "check must not panic on an offset-overflowing index"
+        );
+        let results = results.unwrap().unwrap();
+        assert!(
+            results
+                .0
+                .iter()
+                .any(|(_, e)| matches!(e, CheckError::PackBlobOffsetOverflow { .. })),
+            "check must report PackBlobOffsetOverflow, got: {:?}",
+            results
+                .0
+                .iter()
+                .map(|(_, e)| format!("{e}"))
+                .collect::<Vec<_>>()
+        );
     }
 }
