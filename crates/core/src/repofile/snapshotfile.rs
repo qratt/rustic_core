@@ -348,7 +348,8 @@ impl_repofile!(SnapshotId, FileType::Snapshot, SnapshotFile);
 ///
 /// # Note
 ///
-/// [`SnapshotFile`] implements [`Eq`], [`PartialEq`], [`Ord`], [`PartialOrd`] by comparing only the `time` field.
+/// [`SnapshotFile`] implements [`Eq`], [`PartialEq`], [`Ord`], [`PartialOrd`] by comparing the
+/// `time` field, with the snapshot `id` as deterministic tie-breaker for equal times.
 /// If you need another ordering, you have to implement that yourself.
 pub struct SnapshotFile {
     /// Timestamp of this snapshot
@@ -765,8 +766,13 @@ impl SnapshotFile {
     ) -> RusticResult<Vec<Self>> {
         let latest: Vec<_> = iter
             .into_iter()
-            // find n+1 smallest elements when sorting in decreasing time order
-            .k_smallest_by(n + 1, |s1, s2| s2.time.cmp(&s1.time))
+            // find n+1 smallest elements when sorting in decreasing time order.
+            // The id breaks ties deterministically: `merge` stamps the merged
+            // snapshot with the max input time, so a timestamp tie between the
+            // merged snapshot and its inputs is routine, not theoretical.
+            .k_smallest_by(n + 1, |s1, s2| {
+                s2.time.cmp(&s1.time).then_with(|| s2.id.cmp(&s1.id))
+            })
             .collect();
 
         if latest.len() > n {
@@ -1050,7 +1056,9 @@ impl PartialOrd for SnapshotFile {
 }
 impl Ord for SnapshotFile {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.time.cmp(&other.time)
+        self.time
+            .cmp(&other.time)
+            .then_with(|| self.id.cmp(&other.id))
     }
 }
 
@@ -1319,7 +1327,7 @@ mod tests {
             MockBackend,
             decrypt::{DecryptBackend, DecryptWriteBackend},
         },
-        crypto::{CryptoKey, aespoly1305::Key},
+        crypto::{CryptoKey, aespoly1305::Key, hasher::hash},
         progress::NoProgress,
     };
     use anyhow::Result;
@@ -1458,6 +1466,90 @@ mod tests {
         be.set_zstd(None);
 
         (be, [id1, id2, id3])
+    }
+
+    /// Builds one content-addressed fixture set: two snapshots sharing the
+    /// exact same time (the tie `merge` creates routinely between a merged
+    /// snapshot and its latest input). The stored bytes are serialized with
+    /// distinct paths so their content hashes differ, and the map is keyed by
+    /// the content hash - the same invariant the real save path maintains
+    /// (`hash_write_full`), which any base with `read_full` id-verification
+    /// (e.g. the composition branches) enforces on read.
+    fn same_time_fixtures() -> (Key, HashMap<Id, Bytes>, [Id; 2]) {
+        let key = Key::new();
+        let time = Timestamp::from_second(1_752_483_800)
+            .unwrap()
+            .to_zoned_datetime(TimeZone::UTC);
+        let mut snapshot_files = HashMap::new();
+        let mut ids = Vec::with_capacity(2);
+        for path in ["snap-a", "snap-b"] {
+            let snapshot_file = SnapshotFile {
+                time: time.clone(),
+                paths: StringList(std::collections::BTreeSet::from([path.to_string()])),
+                ..Default::default()
+            };
+            let encrypted = Bytes::from(
+                key.encrypt_data(serde_json::to_string(&snapshot_file).unwrap().as_bytes())
+                    .unwrap(),
+            );
+            let id = hash(&encrypted);
+            ids.push(id);
+            let _ = snapshot_files.insert(id, encrypted);
+        }
+        let [id1, id2]: [Id; 2] = ids.try_into().unwrap();
+        (key, snapshot_files, [id1, id2])
+    }
+
+    /// A `DecryptBackend` over the given fixture set with the given listing
+    /// order (readdir order is arbitrary in reality).
+    fn same_time_backend(
+        key: Key,
+        snapshot_files: HashMap<Id, Bytes>,
+        order: Vec<Id>,
+    ) -> DecryptBackend<Key> {
+        let mut back = MockBackend::new();
+        let _ = back
+            .expect_list_with_size()
+            .returning(move |_| Ok(order.iter().map(|id| (*id, 0)).collect()));
+        let _ = back
+            .expect_read_full()
+            .returning(move |_tpe, id| Ok(snapshot_files.get(id).unwrap().clone()));
+        let mut be = DecryptBackend::new(Arc::new(back), key);
+        be.set_zstd(None);
+        be
+    }
+
+    /// `latest` among snapshots with identical timestamps must resolve
+    /// deterministically to the greatest snapshot id, independent of the
+    /// backend listing order. `merge` stamps the merged snapshot with the max
+    /// input time, so such ties occur routinely after every merge.
+    #[rstest]
+    fn test_snapshot_file_latest_same_time_tiebreak() {
+        let p = Progress::new(NoProgress);
+        // one fixture set (one key -> one set of content-hashed ids); both
+        // listing orders use the SAME ids, so the two orders compare the same
+        // snapshots. (`Key::new()` is random per call, so ids captured across
+        // fixture calls would never match a second call's fixtures.)
+        let (key, snapshot_files, [ida, idb]) = same_time_fixtures();
+        let (id1, id2) = if ida < idb { (ida, idb) } else { (idb, ida) };
+
+        // greatest id listed second: greatest id must win
+        let be = same_time_backend(key.clone(), snapshot_files.clone(), vec![id1, id2]);
+        let latest = SnapshotFile::latest(&be, |_sn| true, &p).unwrap();
+        assert_eq!(latest.id, SnapshotId(id2));
+
+        // same snapshots, reversed listing order: greatest id must still win
+        let be = same_time_backend(key.clone(), snapshot_files.clone(), vec![id2, id1]);
+        let latest = SnapshotFile::latest(&be, |_sn| true, &p).unwrap();
+        assert_eq!(latest.id, SnapshotId(id2));
+
+        // latest~1 is then the other snapshot, again order-independent
+        let be = same_time_backend(key.clone(), snapshot_files.clone(), vec![id1, id2]);
+        let latest_n1 = SnapshotFile::latest_n(&be, |_sn| true, &p, 1).unwrap();
+        assert_eq!(latest_n1.id, SnapshotId(id1));
+        let be = same_time_backend(key, snapshot_files, vec![id2, id1]);
+        let latest_n1 = SnapshotFile::latest_n(&be, |_sn| true, &p, 1).unwrap();
+        assert_eq!(latest_n1.id, SnapshotId(id1));
     }
 
     #[rstest]
