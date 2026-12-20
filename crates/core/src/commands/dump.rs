@@ -27,6 +27,7 @@ use crate::{
 /// * If the node is not a file.
 /// * If a blob cannot be fetched from the backend.
 /// * If writing to `w` fails.
+/// * If the file node has no content but the snapshot stores a non-zero size.
 pub(crate) fn dump<S: IndexedFull>(
     repo: &Repository<S>,
     node: &Node,
@@ -41,6 +42,10 @@ pub(crate) fn dump<S: IndexedFull>(
     }
 
     let Some(content) = node.content.as_ref() else {
+        // a file node without content dumps nothing: only legitimate when the
+        // stored size is 0 (empty file), else the empty output would pass as
+        // a full dump at rc=0
+        ensure_content_matches_size(node)?;
         return Ok(());
     };
 
@@ -88,4 +93,35 @@ fn write_blob(w: &mut impl Write, data: &[u8]) -> RusticResult<()> {
             err,
         )
     })
+}
+
+/// A file node without content must not pass as a full (empty) dump unless
+/// the snapshot really stores an empty file.
+fn ensure_content_matches_size(node: &Node) -> RusticResult<()> {
+    if node.meta.size != 0 {
+        return Err(RusticError::new(
+            ErrorKind::Internal,
+            "File node has no content but the snapshot stores {size} bytes (incomplete content)",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use {super::*, crate::repofile::Metadata, std::ffi::OsStr};
+
+    #[test]
+    fn dump_missing_content_must_not_pass_as_empty() -> RusticResult<()> {
+        let mut node = Node::new_node(OsStr::new("f"), NodeType::File, Metadata::default());
+        node.meta.size = 10;
+        node.content = None;
+        assert!(
+            ensure_content_matches_size(&node).is_err(),
+            "missing content with stored size must not dump empty at rc=0"
+        );
+        node.meta.size = 0;
+        ensure_content_matches_size(&node)?;
+        Ok(())
+    }
 }
