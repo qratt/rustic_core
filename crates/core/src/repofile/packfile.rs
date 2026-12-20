@@ -372,6 +372,13 @@ impl<'a> PackHeaderRef<'a> {
     }
 
     /// Calculate the pack header size from the contained blobs
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug builds if the accumulated header size overflows `u32`.
+    /// The blob lengths come from the (untrusted) index file, so a corrupted
+    /// index with huge lengths can trigger this. Use [`Self::pack_size`] which
+    /// uses checked arithmetic and never panics.
     #[must_use]
     pub(crate) fn size(&self) -> u32 {
         self.0.iter().fold(constants::COMP_OVERHEAD, |acc, blob| {
@@ -380,11 +387,21 @@ impl<'a> PackHeaderRef<'a> {
     }
 
     /// Calculate the pack size from the contained blobs
+    ///
+    /// The blob lengths come from the (untrusted) index file, so the accumulation
+    /// uses checked arithmetic: a corrupted index with huge lengths must not
+    /// overflow the accumulator (debug panic / release wrap). On overflow this
+    /// returns `u32::MAX` as a saturating sentinel; callers that need the exact
+    /// size should validate the index layout separately (see `check`).
     #[must_use]
     pub(crate) fn pack_size(&self) -> u32 {
         self.0.iter().fold(
             constants::COMP_OVERHEAD + constants::LENGTH_LEN,
-            |acc, blob| acc + blob.location.length + HeaderEntry::from_blob(blob).length(),
+            |acc, blob| {
+                acc.checked_add(blob.location.length)
+                    .and_then(|acc| acc.checked_add(HeaderEntry::from_blob(blob).length()))
+                    .unwrap_or(u32::MAX)
+            },
         )
     }
 
@@ -408,11 +425,11 @@ impl<'a> PackHeaderRef<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blob::BlobId;
+    use crate::{id::Id, repofile::indexfile::IndexBlob};
 
     /// Build a raw `HeaderEntry` wire encoding: magic byte + fields (little-endian).
     /// Uncompressed entries: magic + len(u32) + id(32 raw bytes) = 37 bytes.
-    /// Compressed entries: magic + len(u32) + len_data(u32) + id(32) = 41 bytes.
+    /// Compressed entries: magic + len(u32) + `len_data(u32)` + id(32) = 41 bytes.
     fn entry(magic: u8, len: u32, id: [u8; 32]) -> Vec<u8> {
         let mut v = vec![magic];
         v.extend_from_slice(&len.to_le_bytes());
@@ -475,8 +492,8 @@ mod tests {
     #[test]
     fn pack_header_accumulates_offsets() {
         let mut data = entry(0, 10, [1; 32]);
-        data.extend_from_slice(&entry(1, 20, [2; 32]).as_slice());
-        data.extend_from_slice(&entry_comp(2, 30, 15, [3; 32]).as_slice());
+        data.extend_from_slice(entry(1, 20, [2; 32]).as_slice());
+        data.extend_from_slice(entry_comp(2, 30, 15, [3; 32]).as_slice());
 
         let header = PackHeader::from_binary(&data).expect("multi-entry header must parse");
         let blobs = header.into_blobs();
@@ -486,7 +503,10 @@ mod tests {
         assert_eq!(blobs[2].location.offset, 30);
         // compressed entry carries uncompressed_length
         assert_eq!(
-            blobs[2].location.uncompressed_length.map(|n| n.get()),
+            blobs[2]
+                .location
+                .uncompressed_length
+                .map(std::num::NonZero::get),
             Some(15)
         );
     }
@@ -502,7 +522,7 @@ mod tests {
         // Two entries; the second claims a huge length so the accumulation
         // `offset += length` would overflow u32.
         let mut data = entry(0, 10, [1; 32]);
-        data.extend_from_slice(&entry(0, u32::MAX, [2; 32]).as_slice());
+        data.extend_from_slice(entry(0, u32::MAX, [2; 32]).as_slice());
         let res = std::panic::catch_unwind(|| PackHeader::from_binary(&data));
         assert!(res.is_ok(), "parse with huge len must not panic");
         assert!(
@@ -511,19 +531,55 @@ mod tests {
         );
     }
 
-    /// Overflow probe: two entries each with len = u32::MAX / 2 + 1 force the
+    /// Overflow probe: two entries each with len = `u32::MAX` / 2 + 1 force the
     /// `offset += length` accumulation to exceed u32. Must be rejected cleanly,
     /// never panic (debug) or silently wrap (release).
     #[test]
     fn pack_header_offset_overflow_is_rejected() {
         let half = (u32::MAX / 2) + 1;
         let mut data = entry(0, half, [1; 32]);
-        data.extend_from_slice(&entry(0, half, [2; 32]).as_slice());
+        data.extend_from_slice(entry(0, half, [2; 32]).as_slice());
         let res = std::panic::catch_unwind(|| PackHeader::from_binary(&data));
         assert!(res.is_ok(), "offset overflow must not panic");
         assert!(
             res.unwrap().is_err(),
             "a header whose accumulated offsets overflow u32 must be rejected"
         );
+    }
+
+    /// Regression test: `PackHeaderRef::pack_size` must not overflow on a
+    /// corrupted index with huge blob lengths.
+    ///
+    /// The blob lengths come from the (untrusted) index file. Before the fix the
+    /// accumulation used plain `+`, which overflows u32 on crafted lengths:
+    /// debug builds panic (`attempt to add with overflow`), release builds wrap
+    /// to a wrong size. The fix uses `checked_add` and saturates to `u32::MAX`.
+    #[test]
+    fn test_pack_header_ref_pack_size_overflow_no_panic() {
+        // Two blobs whose lengths sum to > u32::MAX.
+        let blobs = vec![
+            IndexBlob {
+                id: crate::blob::BlobId::from(Id::default()),
+                tpe: BlobType::Data,
+                location: BlobLocation {
+                    offset: 0,
+                    length: u32::MAX / 2 + 1,
+                    uncompressed_length: None,
+                },
+            },
+            IndexBlob {
+                id: crate::blob::BlobId::from(Id::default()),
+                tpe: BlobType::Data,
+                location: BlobLocation {
+                    offset: u32::MAX / 2 + 1,
+                    length: u32::MAX / 2 + 1,
+                    uncompressed_length: None,
+                },
+            },
+        ];
+        // Must not panic.
+        let size = PackHeaderRef(&blobs).pack_size();
+        // Saturates to u32::MAX on overflow.
+        assert_eq!(size, u32::MAX);
     }
 }
