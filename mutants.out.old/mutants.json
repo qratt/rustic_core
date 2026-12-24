@@ -1,0 +1,322 @@
+[
+  {
+    "diff": "--- crates/core/src/repofile/packfile.rs\n+++ replace PackHeader::from_file -> RusticResult<Self> with RusticResult::new()\n@@ -260,105 +260,17 @@\n         be: &impl DecryptReadBackend,\n         id: PackId,\n         size_hint: Option<u32>,\n         pack_size: u32,\n     ) -> RusticResult<Self> {\n         // guess the header size from size_hint and pack_size\n         // If the guess is too small, we have to re-read. If the guess is too large, we have to have read too much\n         // but this should normally not matter too much. So we try to overguess here...\n-        let size_guess = size_hint.unwrap_or(0);\n-\n-        // read (guessed) header + length field\n-        let read_size = size_guess + constants::LENGTH_LEN;\n-        let offset = pack_size - read_size;\n-        let mut data = be.read_partial(FileType::Pack, &id, false, offset, read_size)?;\n-\n-        // a backend may deliver fewer bytes than requested (short/torn read,\n-        // lying range response): the header-length field at the tail would be\n-        // missing and `split_off(size_guess)` below would panic. Report it as a\n-        // clean error; the repair caller treats an unreadable header as \"remove\n-        // from index\".\n-        if u32::try_from(data.len()).unwrap_or(u32::MAX) < read_size {\n-            return Err(RusticError::new(\n-                ErrorKind::Repository,\n-                format!(\n-                    \"pack {id}: returned truncated data reading the header: expected at least {read_size} bytes, got {}\",\n-                    data.len()\n-                ),\n-            ));\n-        }\n-\n-        // get header length from the file\n-        let size_real = PackHeaderLength::from_binary(&data.split_off(size_guess as usize))\n-            .map_err(|err| {\n-                RusticError::with_source(\n-                    ErrorKind::Internal,\n-                    \"Reading pack header length failed\",\n-                    err,\n-                )\n-            })?\n-            .to_u32();\n-        trace!(\"header size: {size_real}\");\n-\n-        if size_real + constants::LENGTH_LEN > pack_size {\n-            return Err(RusticError::new(\n-                ErrorKind::Internal,\n-                \"Read header length `{size_real}` + `{length}` is larger than `{pack_size}`!\",\n-            )\n-            .attach_context(\"size_real\", size_real.to_string())\n-            .attach_context(\"pack_size\", pack_size.to_string())\n-            .attach_context(\"length\", constants::LENGTH_LEN.to_string()));\n-        }\n-\n-        // now read the header\n-        let data = if size_real <= size_guess {\n-            // header was already read\n-            data.split_off((size_guess - size_real) as usize)\n-        } else {\n-            // size_guess was too small; we have to read again\n-            let offset = pack_size - size_real - constants::LENGTH_LEN;\n-            be.read_partial(FileType::Pack, &id, false, offset, size_real)?\n-        };\n-\n-        // the (re-)read header can also be short (same fault): `decrypt`/\n-        // `from_binary` would then read past the buffer. Report it cleanly.\n-        if u32::try_from(data.len()).unwrap_or(u32::MAX) < size_real {\n-            return Err(RusticError::new(\n-                ErrorKind::Repository,\n-                format!(\n-                    \"pack {id}: returned truncated data reading the header body: expected at least {size_real} bytes, got {}\",\n-                    data.len()\n-                ),\n-            ));\n-        }\n-\n-        let header = Self::from_binary(&be.decrypt(&data)?).map_err(|err| {\n-            RusticError::with_source(ErrorKind::Internal, \"Reading pack header failed.\", err)\n-        })?;\n-\n-        if header.size() != size_real {\n-            return Err(RusticError::new(\n-                ErrorKind::Internal,\n-                \"Read header length doesn't match header contents!\",\n-            )\n-            .attach_context(\"size_real\", size_real.to_string())\n-            .attach_context(\"size_computed\", header.size().to_string()));\n-        }\n-\n-        if header.pack_size() != pack_size {\n-            return Err(RusticError::new(\n-                ErrorKind::Internal,\n-                \"pack size `{size_computed}` computed from header doesn't match real pack file size `{size_real}`!\",\n-            )\n-            .attach_context(\"size_real\", pack_size.to_string())\n-            .attach_context(\"size_computed\", header.pack_size().to_string()));\n-        }\n-\n-        Ok(header)\n+        RusticResult::new() /* ~ changed by cargo-mutants ~ */\n     }\n \n     /// Convert this [`PackHeader`] into a [`Vec`] of [`IndexBlob`]s\n     // Clippy lint: Destructor for [`PackHeader`] cannot be evaluated at compile time\n     #[allow(clippy::missing_const_for_fn)]\n     #[must_use]\n     pub(crate) fn into_blobs(self) -> Vec<IndexBlob> {\n         self.0\n",
+    "file": "crates/core/src/repofile/packfile.rs",
+    "function": {
+      "function_name": "PackHeader::from_file",
+      "return_type": "-> RusticResult<Self>",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 357
+        },
+        "start": {
+          "column": 5,
+          "line": 244
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/repofile/packfile.rs:268:9: replace PackHeader::from_file -> RusticResult<Self> with RusticResult::new()",
+    "package": "rustic_core",
+    "replacement": "RusticResult::new()",
+    "span": {
+      "end": {
+        "column": 19,
+        "line": 356
+      },
+      "start": {
+        "column": 9,
+        "line": 268
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/repofile/packfile.rs\n+++ replace PackHeader::from_file -> RusticResult<Self> with RusticResult::from_iter([Default::default()])\n@@ -260,105 +260,17 @@\n         be: &impl DecryptReadBackend,\n         id: PackId,\n         size_hint: Option<u32>,\n         pack_size: u32,\n     ) -> RusticResult<Self> {\n         // guess the header size from size_hint and pack_size\n         // If the guess is too small, we have to re-read. If the guess is too large, we have to have read too much\n         // but this should normally not matter too much. So we try to overguess here...\n-        let size_guess = size_hint.unwrap_or(0);\n-\n-        // read (guessed) header + length field\n-        let read_size = size_guess + constants::LENGTH_LEN;\n-        let offset = pack_size - read_size;\n-        let mut data = be.read_partial(FileType::Pack, &id, false, offset, read_size)?;\n-\n-        // a backend may deliver fewer bytes than requested (short/torn read,\n-        // lying range response): the header-length field at the tail would be\n-        // missing and `split_off(size_guess)` below would panic. Report it as a\n-        // clean error; the repair caller treats an unreadable header as \"remove\n-        // from index\".\n-        if u32::try_from(data.len()).unwrap_or(u32::MAX) < read_size {\n-            return Err(RusticError::new(\n-                ErrorKind::Repository,\n-                format!(\n-                    \"pack {id}: returned truncated data reading the header: expected at least {read_size} bytes, got {}\",\n-                    data.len()\n-                ),\n-            ));\n-        }\n-\n-        // get header length from the file\n-        let size_real = PackHeaderLength::from_binary(&data.split_off(size_guess as usize))\n-            .map_err(|err| {\n-                RusticError::with_source(\n-                    ErrorKind::Internal,\n-                    \"Reading pack header length failed\",\n-                    err,\n-                )\n-            })?\n-            .to_u32();\n-        trace!(\"header size: {size_real}\");\n-\n-        if size_real + constants::LENGTH_LEN > pack_size {\n-            return Err(RusticError::new(\n-                ErrorKind::Internal,\n-                \"Read header length `{size_real}` + `{length}` is larger than `{pack_size}`!\",\n-            )\n-            .attach_context(\"size_real\", size_real.to_string())\n-            .attach_context(\"pack_size\", pack_size.to_string())\n-            .attach_context(\"length\", constants::LENGTH_LEN.to_string()));\n-        }\n-\n-        // now read the header\n-        let data = if size_real <= size_guess {\n-            // header was already read\n-            data.split_off((size_guess - size_real) as usize)\n-        } else {\n-            // size_guess was too small; we have to read again\n-            let offset = pack_size - size_real - constants::LENGTH_LEN;\n-            be.read_partial(FileType::Pack, &id, false, offset, size_real)?\n-        };\n-\n-        // the (re-)read header can also be short (same fault): `decrypt`/\n-        // `from_binary` would then read past the buffer. Report it cleanly.\n-        if u32::try_from(data.len()).unwrap_or(u32::MAX) < size_real {\n-            return Err(RusticError::new(\n-                ErrorKind::Repository,\n-                format!(\n-                    \"pack {id}: returned truncated data reading the header body: expected at least {size_real} bytes, got {}\",\n-                    data.len()\n-                ),\n-            ));\n-        }\n-\n-        let header = Self::from_binary(&be.decrypt(&data)?).map_err(|err| {\n-            RusticError::with_source(ErrorKind::Internal, \"Reading pack header failed.\", err)\n-        })?;\n-\n-        if header.size() != size_real {\n-            return Err(RusticError::new(\n-                ErrorKind::Internal,\n-                \"Read header length doesn't match header contents!\",\n-            )\n-            .attach_context(\"size_real\", size_real.to_string())\n-            .attach_context(\"size_computed\", header.size().to_string()));\n-        }\n-\n-        if header.pack_size() != pack_size {\n-            return Err(RusticError::new(\n-                ErrorKind::Internal,\n-                \"pack size `{size_computed}` computed from header doesn't match real pack file size `{size_real}`!\",\n-            )\n-            .attach_context(\"size_real\", pack_size.to_string())\n-            .attach_context(\"size_computed\", header.pack_size().to_string()));\n-        }\n-\n-        Ok(header)\n+        RusticResult::from_iter([Default::default()]) /* ~ changed by cargo-mutants ~ */\n     }\n \n     /// Convert this [`PackHeader`] into a [`Vec`] of [`IndexBlob`]s\n     // Clippy lint: Destructor for [`PackHeader`] cannot be evaluated at compile time\n     #[allow(clippy::missing_const_for_fn)]\n     #[must_use]\n     pub(crate) fn into_blobs(self) -> Vec<IndexBlob> {\n         self.0\n",
+    "file": "crates/core/src/repofile/packfile.rs",
+    "function": {
+      "function_name": "PackHeader::from_file",
+      "return_type": "-> RusticResult<Self>",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 357
+        },
+        "start": {
+          "column": 5,
+          "line": 244
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/repofile/packfile.rs:268:9: replace PackHeader::from_file -> RusticResult<Self> with RusticResult::from_iter([Default::default()])",
+    "package": "rustic_core",
+    "replacement": "RusticResult::from_iter([Default::default()])",
+    "span": {
+      "end": {
+        "column": 19,
+        "line": 356
+      },
+      "start": {
+        "column": 9,
+        "line": 268
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/repofile/packfile.rs\n+++ replace PackHeader::from_file -> RusticResult<Self> with RusticResult::new(Default::default())\n@@ -260,105 +260,17 @@\n         be: &impl DecryptReadBackend,\n         id: PackId,\n         size_hint: Option<u32>,\n         pack_size: u32,\n     ) -> RusticResult<Self> {\n         // guess the header size from size_hint and pack_size\n         // If the guess is too small, we have to re-read. If the guess is too large, we have to have read too much\n         // but this should normally not matter too much. So we try to overguess here...\n-        let size_guess = size_hint.unwrap_or(0);\n-\n-        // read (guessed) header + length field\n-        let read_size = size_guess + constants::LENGTH_LEN;\n-        let offset = pack_size - read_size;\n-        let mut data = be.read_partial(FileType::Pack, &id, false, offset, read_size)?;\n-\n-        // a backend may deliver fewer bytes than requested (short/torn read,\n-        // lying range response): the header-length field at the tail would be\n-        // missing and `split_off(size_guess)` below would panic. Report it as a\n-        // clean error; the repair caller treats an unreadable header as \"remove\n-        // from index\".\n-        if u32::try_from(data.len()).unwrap_or(u32::MAX) < read_size {\n-            return Err(RusticError::new(\n-                ErrorKind::Repository,\n-                format!(\n-                    \"pack {id}: returned truncated data reading the header: expected at least {read_size} bytes, got {}\",\n-                    data.len()\n-                ),\n-            ));\n-        }\n-\n-        // get header length from the file\n-        let size_real = PackHeaderLength::from_binary(&data.split_off(size_guess as usize))\n-            .map_err(|err| {\n-                RusticError::with_source(\n-                    ErrorKind::Internal,\n-                    \"Reading pack header length failed\",\n-                    err,\n-                )\n-            })?\n-            .to_u32();\n-        trace!(\"header size: {size_real}\");\n-\n-        if size_real + constants::LENGTH_LEN > pack_size {\n-            return Err(RusticError::new(\n-                ErrorKind::Internal,\n-                \"Read header length `{size_real}` + `{length}` is larger than `{pack_size}`!\",\n-            )\n-            .attach_context(\"size_real\", size_real.to_string())\n-            .attach_context(\"pack_size\", pack_size.to_string())\n-            .attach_context(\"length\", constants::LENGTH_LEN.to_string()));\n-        }\n-\n-        // now read the header\n-        let data = if size_real <= size_guess {\n-            // header was already read\n-            data.split_off((size_guess - size_real) as usize)\n-        } else {\n-            // size_guess was too small; we have to read again\n-            let offset = pack_size - size_real - constants::LENGTH_LEN;\n-            be.read_partial(FileType::Pack, &id, false, offset, size_real)?\n-        };\n-\n-        // the (re-)read header can also be short (same fault): `decrypt`/\n-        // `from_binary` would then read past the buffer. Report it cleanly.\n-        if u32::try_from(data.len()).unwrap_or(u32::MAX) < size_real {\n-            return Err(RusticError::new(\n-                ErrorKind::Repository,\n-                format!(\n-                    \"pack {id}: returned truncated data reading the header body: expected at least {size_real} bytes, got {}\",\n-                    data.len()\n-                ),\n-            ));\n-        }\n-\n-        let header = Self::from_binary(&be.decrypt(&data)?).map_err(|err| {\n-            RusticError::with_source(ErrorKind::Internal, \"Reading pack header failed.\", err)\n-        })?;\n-\n-        if header.size() != size_real {\n-            return Err(RusticError::new(\n-                ErrorKind::Internal,\n-                \"Read header length doesn't match header contents!\",\n-            )\n-            .attach_context(\"size_real\", size_real.to_string())\n-            .attach_context(\"size_computed\", header.size().to_string()));\n-        }\n-\n-        if header.pack_size() != pack_size {\n-            return Err(RusticError::new(\n-                ErrorKind::Internal,\n-                \"pack size `{size_computed}` computed from header doesn't match real pack file size `{size_real}`!\",\n-            )\n-            .attach_context(\"size_real\", pack_size.to_string())\n-            .attach_context(\"size_computed\", header.pack_size().to_string()));\n-        }\n-\n-        Ok(header)\n+        RusticResult::new(Default::default()) /* ~ changed by cargo-mutants ~ */\n     }\n \n     /// Convert this [`PackHeader`] into a [`Vec`] of [`IndexBlob`]s\n     // Clippy lint: Destructor for [`PackHeader`] cannot be evaluated at compile time\n     #[allow(clippy::missing_const_for_fn)]\n     #[must_use]\n     pub(crate) fn into_blobs(self) -> Vec<IndexBlob> {\n         self.0\n",
+    "file": "crates/core/src/repofile/packfile.rs",
+    "function": {
+      "function_name": "PackHeader::from_file",
+      "return_type": "-> RusticResult<Self>",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 357
+        },
+        "start": {
+          "column": 5,
+          "line": 244
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/repofile/packfile.rs:268:9: replace PackHeader::from_file -> RusticResult<Self> with RusticResult::new(Default::default())",
+    "package": "rustic_core",
+    "replacement": "RusticResult::new(Default::default())",
+    "span": {
+      "end": {
+        "column": 19,
+        "line": 356
+      },
+      "start": {
+        "column": 9,
+        "line": 268
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/repofile/packfile.rs\n+++ replace PackHeader::from_file -> RusticResult<Self> with RusticResult::from(Default::default())\n@@ -260,105 +260,17 @@\n         be: &impl DecryptReadBackend,\n         id: PackId,\n         size_hint: Option<u32>,\n         pack_size: u32,\n     ) -> RusticResult<Self> {\n         // guess the header size from size_hint and pack_size\n         // If the guess is too small, we have to re-read. If the guess is too large, we have to have read too much\n         // but this should normally not matter too much. So we try to overguess here...\n-        let size_guess = size_hint.unwrap_or(0);\n-\n-        // read (guessed) header + length field\n-        let read_size = size_guess + constants::LENGTH_LEN;\n-        let offset = pack_size - read_size;\n-        let mut data = be.read_partial(FileType::Pack, &id, false, offset, read_size)?;\n-\n-        // a backend may deliver fewer bytes than requested (short/torn read,\n-        // lying range response): the header-length field at the tail would be\n-        // missing and `split_off(size_guess)` below would panic. Report it as a\n-        // clean error; the repair caller treats an unreadable header as \"remove\n-        // from index\".\n-        if u32::try_from(data.len()).unwrap_or(u32::MAX) < read_size {\n-            return Err(RusticError::new(\n-                ErrorKind::Repository,\n-                format!(\n-                    \"pack {id}: returned truncated data reading the header: expected at least {read_size} bytes, got {}\",\n-                    data.len()\n-                ),\n-            ));\n-        }\n-\n-        // get header length from the file\n-        let size_real = PackHeaderLength::from_binary(&data.split_off(size_guess as usize))\n-            .map_err(|err| {\n-                RusticError::with_source(\n-                    ErrorKind::Internal,\n-                    \"Reading pack header length failed\",\n-                    err,\n-                )\n-            })?\n-            .to_u32();\n-        trace!(\"header size: {size_real}\");\n-\n-        if size_real + constants::LENGTH_LEN > pack_size {\n-            return Err(RusticError::new(\n-                ErrorKind::Internal,\n-                \"Read header length `{size_real}` + `{length}` is larger than `{pack_size}`!\",\n-            )\n-            .attach_context(\"size_real\", size_real.to_string())\n-            .attach_context(\"pack_size\", pack_size.to_string())\n-            .attach_context(\"length\", constants::LENGTH_LEN.to_string()));\n-        }\n-\n-        // now read the header\n-        let data = if size_real <= size_guess {\n-            // header was already read\n-            data.split_off((size_guess - size_real) as usize)\n-        } else {\n-            // size_guess was too small; we have to read again\n-            let offset = pack_size - size_real - constants::LENGTH_LEN;\n-            be.read_partial(FileType::Pack, &id, false, offset, size_real)?\n-        };\n-\n-        // the (re-)read header can also be short (same fault): `decrypt`/\n-        // `from_binary` would then read past the buffer. Report it cleanly.\n-        if u32::try_from(data.len()).unwrap_or(u32::MAX) < size_real {\n-            return Err(RusticError::new(\n-                ErrorKind::Repository,\n-                format!(\n-                    \"pack {id}: returned truncated data reading the header body: expected at least {size_real} bytes, got {}\",\n-                    data.len()\n-                ),\n-            ));\n-        }\n-\n-        let header = Self::from_binary(&be.decrypt(&data)?).map_err(|err| {\n-            RusticError::with_source(ErrorKind::Internal, \"Reading pack header failed.\", err)\n-        })?;\n-\n-        if header.size() != size_real {\n-            return Err(RusticError::new(\n-                ErrorKind::Internal,\n-                \"Read header length doesn't match header contents!\",\n-            )\n-            .attach_context(\"size_real\", size_real.to_string())\n-            .attach_context(\"size_computed\", header.size().to_string()));\n-        }\n-\n-        if header.pack_size() != pack_size {\n-            return Err(RusticError::new(\n-                ErrorKind::Internal,\n-                \"pack size `{size_computed}` computed from header doesn't match real pack file size `{size_real}`!\",\n-            )\n-            .attach_context(\"size_real\", pack_size.to_string())\n-            .attach_context(\"size_computed\", header.pack_size().to_string()));\n-        }\n-\n-        Ok(header)\n+        RusticResult::from(Default::default()) /* ~ changed by cargo-mutants ~ */\n     }\n \n     /// Convert this [`PackHeader`] into a [`Vec`] of [`IndexBlob`]s\n     // Clippy lint: Destructor for [`PackHeader`] cannot be evaluated at compile time\n     #[allow(clippy::missing_const_for_fn)]\n     #[must_use]\n     pub(crate) fn into_blobs(self) -> Vec<IndexBlob> {\n         self.0\n",
+    "file": "crates/core/src/repofile/packfile.rs",
+    "function": {
+      "function_name": "PackHeader::from_file",
+      "return_type": "-> RusticResult<Self>",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 357
+        },
+        "start": {
+          "column": 5,
+          "line": 244
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/core/src/repofile/packfile.rs:268:9: replace PackHeader::from_file -> RusticResult<Self> with RusticResult::from(Default::default())",
+    "package": "rustic_core",
+    "replacement": "RusticResult::from(Default::default())",
+    "span": {
+      "end": {
+        "column": 19,
+        "line": 356
+      },
+      "start": {
+        "column": 9,
+        "line": 268
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/repofile/packfile.rs\n+++ replace < with == in PackHeader::from_file\n@@ -272,17 +272,17 @@\n         let offset = pack_size - read_size;\n         let mut data = be.read_partial(FileType::Pack, &id, false, offset, read_size)?;\n \n         // a backend may deliver fewer bytes than requested (short/torn read,\n         // lying range response): the header-length field at the tail would be\n         // missing and `split_off(size_guess)` below would panic. Report it as a\n         // clean error; the repair caller treats an unreadable header as \"remove\n         // from index\".\n-        if u32::try_from(data.len()).unwrap_or(u32::MAX) < read_size {\n+        if u32::try_from(data.len()).unwrap_or(u32::MAX) == /* ~ changed by cargo-mutants ~ */ read_size {\n             return Err(RusticError::new(\n                 ErrorKind::Repository,\n                 format!(\n                     \"pack {id}: returned truncated data reading the header: expected at least {read_size} bytes, got {}\",\n                     data.len()\n                 ),\n             ));\n         }\n",
+    "file": "crates/core/src/repofile/packfile.rs",
+    "function": {
+      "function_name": "PackHeader::from_file",
+      "return_type": "-> RusticResult<Self>",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 357
+        },
+        "start": {
+          "column": 5,
+          "line": 244
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "crates/core/src/repofile/packfile.rs:280:58: replace < with == in PackHeader::from_file",
+    "package": "rustic_core",
+    "replacement": "==",
+    "span": {
+      "end": {
+        "column": 59,
+        "line": 280
+      },
+      "start": {
+        "column": 58,
+        "line": 280
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/repofile/packfile.rs\n+++ replace < with > in PackHeader::from_file\n@@ -272,17 +272,17 @@\n         let offset = pack_size - read_size;\n         let mut data = be.read_partial(FileType::Pack, &id, false, offset, read_size)?;\n \n         // a backend may deliver fewer bytes than requested (short/torn read,\n         // lying range response): the header-length field at the tail would be\n         // missing and `split_off(size_guess)` below would panic. Report it as a\n         // clean error; the repair caller treats an unreadable header as \"remove\n         // from index\".\n-        if u32::try_from(data.len()).unwrap_or(u32::MAX) < read_size {\n+        if u32::try_from(data.len()).unwrap_or(u32::MAX) > /* ~ changed by cargo-mutants ~ */ read_size {\n             return Err(RusticError::new(\n                 ErrorKind::Repository,\n                 format!(\n                     \"pack {id}: returned truncated data reading the header: expected at least {read_size} bytes, got {}\",\n                     data.len()\n                 ),\n             ));\n         }\n",
+    "file": "crates/core/src/repofile/packfile.rs",
+    "function": {
+      "function_name": "PackHeader::from_file",
+      "return_type": "-> RusticResult<Self>",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 357
+        },
+        "start": {
+          "column": 5,
+          "line": 244
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "crates/core/src/repofile/packfile.rs:280:58: replace < with > in PackHeader::from_file",
+    "package": "rustic_core",
+    "replacement": ">",
+    "span": {
+      "end": {
+        "column": 59,
+        "line": 280
+      },
+      "start": {
+        "column": 58,
+        "line": 280
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/repofile/packfile.rs\n+++ replace < with <= in PackHeader::from_file\n@@ -272,17 +272,17 @@\n         let offset = pack_size - read_size;\n         let mut data = be.read_partial(FileType::Pack, &id, false, offset, read_size)?;\n \n         // a backend may deliver fewer bytes than requested (short/torn read,\n         // lying range response): the header-length field at the tail would be\n         // missing and `split_off(size_guess)` below would panic. Report it as a\n         // clean error; the repair caller treats an unreadable header as \"remove\n         // from index\".\n-        if u32::try_from(data.len()).unwrap_or(u32::MAX) < read_size {\n+        if u32::try_from(data.len()).unwrap_or(u32::MAX) <= /* ~ changed by cargo-mutants ~ */ read_size {\n             return Err(RusticError::new(\n                 ErrorKind::Repository,\n                 format!(\n                     \"pack {id}: returned truncated data reading the header: expected at least {read_size} bytes, got {}\",\n                     data.len()\n                 ),\n             ));\n         }\n",
+    "file": "crates/core/src/repofile/packfile.rs",
+    "function": {
+      "function_name": "PackHeader::from_file",
+      "return_type": "-> RusticResult<Self>",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 357
+        },
+        "start": {
+          "column": 5,
+          "line": 244
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "crates/core/src/repofile/packfile.rs:280:58: replace < with <= in PackHeader::from_file",
+    "package": "rustic_core",
+    "replacement": "<=",
+    "span": {
+      "end": {
+        "column": 59,
+        "line": 280
+      },
+      "start": {
+        "column": 58,
+        "line": 280
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/repofile/packfile.rs\n+++ replace < with == in PackHeader::from_file\n@@ -316,17 +316,17 @@\n         } else {\n             // size_guess was too small; we have to read again\n             let offset = pack_size - size_real - constants::LENGTH_LEN;\n             be.read_partial(FileType::Pack, &id, false, offset, size_real)?\n         };\n \n         // the (re-)read header can also be short (same fault): `decrypt`/\n         // `from_binary` would then read past the buffer. Report it cleanly.\n-        if u32::try_from(data.len()).unwrap_or(u32::MAX) < size_real {\n+        if u32::try_from(data.len()).unwrap_or(u32::MAX) == /* ~ changed by cargo-mutants ~ */ size_real {\n             return Err(RusticError::new(\n                 ErrorKind::Repository,\n                 format!(\n                     \"pack {id}: returned truncated data reading the header body: expected at least {size_real} bytes, got {}\",\n                     data.len()\n                 ),\n             ));\n         }\n",
+    "file": "crates/core/src/repofile/packfile.rs",
+    "function": {
+      "function_name": "PackHeader::from_file",
+      "return_type": "-> RusticResult<Self>",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 357
+        },
+        "start": {
+          "column": 5,
+          "line": 244
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "crates/core/src/repofile/packfile.rs:324:58: replace < with == in PackHeader::from_file",
+    "package": "rustic_core",
+    "replacement": "==",
+    "span": {
+      "end": {
+        "column": 59,
+        "line": 324
+      },
+      "start": {
+        "column": 58,
+        "line": 324
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/repofile/packfile.rs\n+++ replace < with > in PackHeader::from_file\n@@ -316,17 +316,17 @@\n         } else {\n             // size_guess was too small; we have to read again\n             let offset = pack_size - size_real - constants::LENGTH_LEN;\n             be.read_partial(FileType::Pack, &id, false, offset, size_real)?\n         };\n \n         // the (re-)read header can also be short (same fault): `decrypt`/\n         // `from_binary` would then read past the buffer. Report it cleanly.\n-        if u32::try_from(data.len()).unwrap_or(u32::MAX) < size_real {\n+        if u32::try_from(data.len()).unwrap_or(u32::MAX) > /* ~ changed by cargo-mutants ~ */ size_real {\n             return Err(RusticError::new(\n                 ErrorKind::Repository,\n                 format!(\n                     \"pack {id}: returned truncated data reading the header body: expected at least {size_real} bytes, got {}\",\n                     data.len()\n                 ),\n             ));\n         }\n",
+    "file": "crates/core/src/repofile/packfile.rs",
+    "function": {
+      "function_name": "PackHeader::from_file",
+      "return_type": "-> RusticResult<Self>",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 357
+        },
+        "start": {
+          "column": 5,
+          "line": 244
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "crates/core/src/repofile/packfile.rs:324:58: replace < with > in PackHeader::from_file",
+    "package": "rustic_core",
+    "replacement": ">",
+    "span": {
+      "end": {
+        "column": 59,
+        "line": 324
+      },
+      "start": {
+        "column": 58,
+        "line": 324
+      }
+    }
+  },
+  {
+    "diff": "--- crates/core/src/repofile/packfile.rs\n+++ replace < with <= in PackHeader::from_file\n@@ -316,17 +316,17 @@\n         } else {\n             // size_guess was too small; we have to read again\n             let offset = pack_size - size_real - constants::LENGTH_LEN;\n             be.read_partial(FileType::Pack, &id, false, offset, size_real)?\n         };\n \n         // the (re-)read header can also be short (same fault): `decrypt`/\n         // `from_binary` would then read past the buffer. Report it cleanly.\n-        if u32::try_from(data.len()).unwrap_or(u32::MAX) < size_real {\n+        if u32::try_from(data.len()).unwrap_or(u32::MAX) <= /* ~ changed by cargo-mutants ~ */ size_real {\n             return Err(RusticError::new(\n                 ErrorKind::Repository,\n                 format!(\n                     \"pack {id}: returned truncated data reading the header body: expected at least {size_real} bytes, got {}\",\n                     data.len()\n                 ),\n             ));\n         }\n",
+    "file": "crates/core/src/repofile/packfile.rs",
+    "function": {
+      "function_name": "PackHeader::from_file",
+      "return_type": "-> RusticResult<Self>",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 357
+        },
+        "start": {
+          "column": 5,
+          "line": 244
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "crates/core/src/repofile/packfile.rs:324:58: replace < with <= in PackHeader::from_file",
+    "package": "rustic_core",
+    "replacement": "<=",
+    "span": {
+      "end": {
+        "column": 59,
+        "line": 324
+      },
+      "start": {
+        "column": 58,
+        "line": 324
+      }
+    }
+  }
+]

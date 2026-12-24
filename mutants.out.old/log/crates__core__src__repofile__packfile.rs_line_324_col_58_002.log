@@ -1,0 +1,83 @@
+
+*** crates/core/src/repofile/packfile.rs:324:58: replace < with <= in PackHeader::from_file
+
+*** mutation diff:
+--- crates/core/src/repofile/packfile.rs
++++ replace < with <= in PackHeader::from_file
+@@ -316,17 +316,17 @@
+         } else {
+             // size_guess was too small; we have to read again
+             let offset = pack_size - size_real - constants::LENGTH_LEN;
+             be.read_partial(FileType::Pack, &id, false, offset, size_real)?
+         };
+ 
+         // the (re-)read header can also be short (same fault): `decrypt`/
+         // `from_binary` would then read past the buffer. Report it cleanly.
+-        if u32::try_from(data.len()).unwrap_or(u32::MAX) < size_real {
++        if u32::try_from(data.len()).unwrap_or(u32::MAX) <= /* ~ changed by cargo-mutants ~ */ size_real {
+             return Err(RusticError::new(
+                 ErrorKind::Repository,
+                 format!(
+                     "pack {id}: returned truncated data reading the header body: expected at least {size_real} bytes, got {}",
+                     data.len()
+                 ),
+             ));
+         }
+
+
+*** /home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo test --no-run --verbose --package=rustic_core@0.14.0
+       Fresh proc-macro2 v1.0.107
+       Fresh quote v1.0.47
+       Fresh syn v3.0.10
+       Fresh zeroize v1.9.2
+       Fresh subtle v2.6.1
+       Fresh typenum v1.20.1
+       Fresh rand_core v0.10.1
+       Fresh cmov v0.5.4
+       Fresh ctutils v0.4.9
+       Fresh hybrid-array v0.4.15
+       Fresh serde_core v1.0.229
+       Fresh crypto-common v0.2.2
+       Fresh libc v0.2.191
+       Fresh block-buffer v0.12.2
+       Fresh bytes v1.12.2
+       Fresh const-oid v0.10.3
+       Fresh digest v0.11.3
+       Fresh block-padding v0.4.2
+       Fresh cpufeatures v0.3.1
+       Fresh inout v0.2.6
+   Compiling serde_derive v1.0.229
+     Running `/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustc --crate-name serde_derive --edition=2021 /home/dev/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_derive-1.0.229/src/lib.rs --error-format=json --json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent --crate-type proc-macro --emit=dep-info,link -C prefer-dynamic -C opt-level=3 -C embed-bitcode=no -C debuginfo=2 -C debug-assertions=on --cfg 'feature="default"' --check-cfg 'cfg(docsrs,test)' --check-cfg 'cfg(feature, values("default", "deserialize_in_place"))' -C metadata=30ac715dab79a929 -C extra-filename=-efec7cd9f9e30af2 --out-dir /tmp/cargo-mutants-rustic_core-NTP93I.tmp/target/debug/build/serde_derive/efec7cd9f9e30af2/out -L dependency=/tmp/cargo-mutants-rustic_core-NTP93I.tmp/target/debug/build/proc-macro2/9f821350604239bd/out -L dependency=/tmp/cargo-mutants-rustic_core-NTP93I.tmp/target/debug/build/quote/e23b20d00a97c9bd/out -L dependency=/tmp/cargo-mutants-rustic_core-NTP93I.tmp/target/debug/build/unicode-ident/6005a237accb4980/out --extern proc_macro2=/tmp/cargo-mutants-rustic_core-NTP93I.tmp/target/debug/build/proc-macro2/9f821350604239bd/out/libproc_macro2-9f821350604239bd.rlib --extern quote=/tmp/cargo-mutants-rustic_core-NTP93I.tmp/target/debug/build/quote/e23b20d00a97c9bd/out/libquote-e23b20d00a97c9bd.rlib --extern syn=/tmp/cargo-mutants-rustic_core-NTP93I.tmp/target/debug/build/syn/53171cea28b9e37e/out/libsyn-53171cea28b9e37e.rlib --extern proc_macro --cap-lints allow --force-warn=unused_crate_dependencies`
+       Fresh autocfg v1.5.1
+       Fresh log v0.4.35
+       Fresh cipher v0.5.2
+       Fresh itoa v1.0.19
+   Compiling num-traits v0.2.19
+     Running `/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustc --crate-name num_traits --edition=2021 /home/dev/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/num-traits-0.2.19/src/lib.rs --error-format=json --json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent --crate-type lib --emit=dep-info,metadata,link -C opt-level=3 -C embed-bitcode=no -C codegen-units=4 -C debuginfo=2 -C debug-assertions=on --cfg 'feature="i128"' --cfg 'feature="std"' --check-cfg 'cfg(docsrs,test)' --check-cfg 'cfg(feature, values("default", "i128", "libm", "std"))' -C metadata=8114dce3b68c4c17 -C extra-filename=-526b884976ff0ba9 --out-dir /tmp/cargo-mutants-rustic_core-NTP93I.tmp/target/debug/build/num-traits/526b884976ff0ba9/out --cap-lints allow --force-warn=unused_crate_dependencies --cfg has_total_cmp --check-cfg 'cfg(has_total_cmp)'`
+   Compiling pin-project-lite v0.2.19
+     Running `/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustc --crate-name pin_project_lite --edition=2018 /home/dev/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/pin-project-lite-0.2.19/src/lib.rs --error-format=json --json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent --crate-type lib --emit=dep-info,metadata,link -C opt-level=3 -C embed-bitcode=no -C codegen-units=4 -C debuginfo=2 -C debug-assertions=on --check-cfg 'cfg(docsrs,test)' --check-cfg 'cfg(feature, values())' -C metadata=656a4f3c6f2f26fd -C extra-filename=-04fd54024dca3780 --out-dir /tmp/cargo-mutants-rustic_core-NTP93I.tmp/target/debug/build/pin-project-lite/04fd54024dca3780/out --cap-lints allow --force-warn=unused_crate_dependencies`
+   Compiling cpubits v0.1.1
+     Running `/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustc --crate-name cpubits --edition=2024 /home/dev/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cpubits-0.1.1/src/lib.rs --error-format=json --json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent --crate-type lib --emit=dep-info,metadata,link -C opt-level=3 -C embed-bitcode=no -C codegen-units=4 -C debuginfo=2 -C debug-assertions=on --check-cfg 'cfg(docsrs,test)' --check-cfg 'cfg(feature, values())' -C metadata=3ffafb5b6d908fdc -C extra-filename=-1b85ae7143850e33 --out-dir /tmp/cargo-mutants-rustic_core-NTP93I.tmp/target/debug/build/cpubits/1b85ae7143850e33/out --cap-lints allow --force-warn=unused_crate_dependencies`
+   Compiling futures-core v0.3.34
+     Running `/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustc --crate-name futures_core --edition=2018 /home/dev/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/futures-core-0.3.34/src/lib.rs --error-format=json --json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent --crate-type lib --emit=dep-info,metadata,link -C opt-level=3 -C embed-bitcode=no -C codegen-units=4 -C debuginfo=2 -C debug-assertions=on --cfg 'feature="alloc"' --cfg 'feature="default"' --cfg 'feature="std"' --check-cfg 'cfg(docsrs,test)' --check-cfg 'cfg(feature, values("alloc", "cfg-target-has-atomic", "default", "portable-atomic", "std", "unstable"))' -C metadata=8cfa6b6a996e5e20 -C extra-filename=-69af6e592f889d3f --out-dir /tmp/cargo-mutants-rustic_core-NTP93I.tmp/target/debug/build/futures-core/69af6e592f889d3f/out --cap-lints allow --force-warn=unused_crate_dependencies`
+   Compiling http v1.6.0
+     Running `/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustc --crate-name http --edition=2021 /home/dev/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/http-1.6.0/src/lib.rs --error-format=json --json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent --crate-type lib --emit=dep-info,metadata,link -C opt-level=3 -C embed-bitcode=no -C codegen-units=4 -C debuginfo=2 -C debug-assertions=on --cfg 'feature="default"' --cfg 'feature="std"' --check-cfg 'cfg(docsrs,test)' --check-cfg 'cfg(feature, values("default", "std"))' -C metadata=648db5561bc9f919 -C extra-filename=-d3a8ed83327d7729 --out-dir /tmp/cargo-mutants-rustic_core-NTP93I.tmp/target/debug/build/http/d3a8ed83327d7729/out --extern bytes=/tmp/cargo-mutants-rustic_core-NTP93I.tmp/target/debug/build/bytes/875d21abf3741466/out/libbytes-875d21abf3741466.rmeta --extern itoa=/tmp/cargo-mutants-rustic_core-NTP93I.tmp/target/debug/build/itoa/662b8506b2d0d8ff/out/libitoa-662b8506b2d0d8ff.rmeta --cap-lints allow --force-warn=unused_crate_dependencies`
+error: failed to write `/tmp/cargo-mutants-rustic_core-NTP93I.tmp/target/debug/build/http/d3a8ed83327d7729/fingerprint/invoked.timestamp`
+
+Caused by:
+  No space left on device (os error 28)
+warning: build failed, waiting for other jobs to finish...
+rustc-LLVM ERROR: IO failure on output stream: No space left on device
+error: could not compile `serde_derive` (lib)
+
+Caused by:
+  process didn't exit successfully: `/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustc --crate-name serde_derive --edition=2021 /home/dev/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_derive-1.0.229/src/lib.rs --error-format=json --json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent --crate-type proc-macro --emit=dep-info,link -C prefer-dynamic -C opt-level=3 -C embed-bitcode=no -C debuginfo=2 -C debug-assertions=on --cfg 'feature="default"' --check-cfg 'cfg(docsrs,test)' --check-cfg 'cfg(feature, values("default", "deserialize_in_place"))' -C metadata=30ac715dab79a929 -C extra-filename=-efec7cd9f9e30af2 --out-dir /tmp/cargo-mutants-rustic_core-NTP93I.tmp/target/debug/build/serde_derive/efec7cd9f9e30af2/out -L dependency=/tmp/cargo-mutants-rustic_core-NTP93I.tmp/target/debug/build/proc-macro2/9f821350604239bd/out -L dependency=/tmp/cargo-mutants-rustic_core-NTP93I.tmp/target/debug/build/quote/e23b20d00a97c9bd/out -L dependency=/tmp/cargo-mutants-rustic_core-NTP93I.tmp/target/debug/build/unicode-ident/6005a237accb4980/out --extern proc_macro2=/tmp/cargo-mutants-rustic_core-NTP93I.tmp/target/debug/build/proc-macro2/9f821350604239bd/out/libproc_macro2-9f821350604239bd.rlib --extern quote=/tmp/cargo-mutants-rustic_core-NTP93I.tmp/target/debug/build/quote/e23b20d00a97c9bd/out/libquote-e23b20d00a97c9bd.rlib --extern syn=/tmp/cargo-mutants-rustic_core-NTP93I.tmp/target/debug/build/syn/53171cea28b9e37e/out/libsyn-53171cea28b9e37e.rlib --extern proc_macro --cap-lints allow --force-warn=unused_crate_dependencies` (exit status: 101)
+error: could not compile `futures-core` (lib)
+
+Caused by:
+  No space left on device (os error 28)
+
+Caused by:
+  failed to parse process output: `/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustc --crate-name futures_core --edition=2018 /home/dev/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/futures-core-0.3.34/src/lib.rs --error-format=json --json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent --crate-type lib --emit=dep-info,metadata,link -C opt-level=3 -C embed-bitcode=no -C codegen-units=4 -C debuginfo=2 -C debug-assertions=on --cfg 'feature="alloc"' --cfg 'feature="default"' --cfg 'feature="std"' --check-cfg 'cfg(docsrs,test)' --check-cfg 'cfg(feature, values("alloc", "cfg-target-has-atomic", "default", "portable-atomic", "std", "unstable"))' -C metadata=8cfa6b6a996e5e20 -C extra-filename=-69af6e592f889d3f --out-dir /tmp/cargo-mutants-rustic_core-NTP93I.tmp/target/debug/build/futures-core/69af6e592f889d3f/out --cap-lints allow --force-warn=unused_crate_dependencies` (exit status: 1)
+
+*** result: Failure(101)
