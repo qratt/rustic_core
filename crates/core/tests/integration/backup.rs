@@ -349,3 +349,130 @@ fn test_backup_unreadable_file_sets_error_count(set_up_repo: Result<RepoOpen>) -
 
     Ok(())
 }
+
+/// #33 regression: exclude-if-present must FAIL CLOSED when the marker check errors.
+///
+/// The old implementation used `Path::exists()` on the marker, which cannot distinguish
+/// "marker absent" from "marker stat failed" — a marker whose stat fails (e.g. a dangling
+/// symlink marker, or a permission-denied parent) was treated as absent and the directory
+/// was backed up (silent over-inclusion of data the user explicitly excluded). The fix
+/// uses `symlink_metadata` and excludes the entry on any non-NotFound stat error.
+///
+/// Deterministic trigger: a dangling symlink used as the exclusion marker. `exists()`
+/// follows the link and returns `false` (old: NOT excluded), while `symlink_metadata`
+/// succeeds (the link itself is present) -> excluded.
+#[cfg(unix)]
+#[rstest]
+fn test_backup_exclude_if_present_fails_closed(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use rustic_core::{
+        LocalSourceFilterOptions, LsOptions, RusticResult,
+        repofile::{Metadata, Node, NodeType},
+    };
+    use std::ffi::OsStr;
+    use std::fs;
+
+    let tmp = tempfile::tempdir()?;
+    let base = tmp.path();
+
+    fs::write(base.join("keep.txt"), "keep")?;
+
+    // a directory the user wants excluded, marked by a DANGLING SYMLINK marker
+    let protected = base.join("protected");
+    fs::create_dir(&protected)?;
+    fs::write(protected.join("secret.txt"), "secret")?;
+    std::os::unix::fs::symlink("/nonexistent/rustic-test-marker", protected.join(".marker"))?;
+
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let paths = PathList::from_iter(Some(base.to_path_buf()));
+
+    let filter_opts =
+        LocalSourceFilterOptions::default().exclude_if_present(vec![".marker".to_string()]);
+    let opts = BackupOptions::default()
+        .as_path(PathBuf::from("test"))
+        .ignore_filter_opts(filter_opts);
+
+    let snapshot = repo.backup(&opts, &paths, SnapshotFile::default())?;
+
+    let repo = repo.to_indexed_ids()?;
+    let mut root_node = Node::new_node(OsStr::new(""), NodeType::Dir, Metadata::default());
+    root_node.subtree = Some(snapshot.tree);
+
+    let mut paths: Vec<PathBuf> = repo
+        .ls(&root_node, &LsOptions::default())?
+        .collect::<RusticResult<Vec<_>>>()?
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    paths.sort();
+
+    assert!(
+        !paths
+            .iter()
+            .any(|p| p.starts_with("protected") || p.to_string_lossy().contains("protected")),
+        "directory marked by a (dangling-symlink) exclusion marker must be excluded \
+         (fail-closed), got paths: {paths:?}"
+    );
+    assert!(
+        paths
+            .iter()
+            .any(|p| p.to_string_lossy().ends_with("keep.txt")),
+        "unmarked files must still be backed up, got paths: {paths:?}"
+    );
+
+    Ok(())
+}
+
+/// #33 regression (walker level): the exclude-if-present / exclude-if-xattr filters fail
+/// CLOSED on a check error instead of warn-and-include.
+///
+/// Exercises `LocalSource::entries()` directly (no repo needed): a directory whose
+/// exclusion-marker stat fails must not appear in the source entries. Uses a dangling
+/// symlink marker (deterministic, no permissions/root needed): the old `exists()`-based
+/// filter treated it as absent and INCLUDED the directory.
+#[cfg(unix)]
+#[rstest]
+fn test_local_source_exclude_if_present_fails_closed() -> Result<()> {
+    use rustic_core::{
+        Excludes, LocalSource, LocalSourceFilterOptions, LocalSourceSaveOptions, ReadSource,
+    };
+    use std::fs;
+
+    let tmp = tempfile::tempdir()?;
+    let base = tmp.path();
+
+    fs::write(base.join("keep.txt"), "keep")?;
+    let protected = base.join("protected");
+    fs::create_dir(&protected)?;
+    fs::write(protected.join("secret.txt"), "secret")?;
+    std::os::unix::fs::symlink("/nonexistent/rustic-test-marker", protected.join(".marker"))?;
+
+    let filter_opts =
+        LocalSourceFilterOptions::default().exclude_if_present(vec![".marker".to_string()]);
+    let source = LocalSource::new(
+        LocalSourceSaveOptions::default(),
+        &Excludes::default(),
+        &filter_opts,
+        &[base.to_path_buf()],
+    )?;
+
+    let mut entries: Vec<PathBuf> = source
+        .entries()
+        .collect::<rustic_core::RusticResult<Vec<_>>>()?
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    entries.sort();
+
+    assert!(
+        !entries
+            .iter()
+            .any(|p| p.starts_with(protected.join("secret.txt"))),
+        "marker-checked directory must be excluded fail-closed, got: {entries:?}"
+    );
+    assert!(
+        entries.iter().any(|p| p == &base.join("keep.txt")),
+        "unmarked file must still be a source entry, got: {entries:?}"
+    );
+
+    Ok(())
+}

@@ -176,19 +176,57 @@ impl LocalSource {
         let needs_entry_filter = !exclude_if_present.is_empty() || !exclude_if_xattr.is_empty();
 
         if needs_entry_filter {
+            // Fail-CLOSED exclusion filters. These filters express an explicit user
+            // intent to KEEP DATA OUT of the backup (e.g. a secrets directory marked
+            // by a marker file or an xattr). The previous behavior was fail-OPEN
+            // when the exclusion check itself errored:
+            // - exclude-if-present used `Path::exists()`, which cannot distinguish
+            //   "marker absent" from "marker stat failed" (permission denied, I/O
+            //   error) -> a present-but-unstat-able marker did NOT exclude the dir;
+            // - exclude-if-xattr warned and continued on an `xattr::list` error ->
+            //   the entry was included.
+            // Both silently backed up data the user explicitly excluded (rc=0).
+            // Now: a marker that is present excludes the entry, and an exclusion
+            // check that errors fails CLOSED (excludes the entry) and reports loudly,
+            // so a transient error can never silently disable an exclusion.
             _ = walk_builder.filter_entry(move |entry| {
-                // exclude-if-present: skip directories containing a marker file
+                // exclude-if-present: skip directories containing a marker file.
+                // Use symlink_metadata (not exists()) so "marker absent" is
+                // distinguishable from "marker check failed"; on a non-NotFound
+                // error, fail closed (exclude) + report.
                 if !exclude_if_present.is_empty()
                     && let Some(tpe) = entry.file_type()
                     && tpe.is_dir()
-                    && exclude_if_present
-                        .iter()
-                        .any(|file| entry.path().join(file).exists())
                 {
-                    return false;
+                    for file in &exclude_if_present {
+                        let marker = entry.path().join(file);
+                        match std::fs::symlink_metadata(&marker) {
+                            Ok(_) => {
+                                // marker present -> exclude (even if otherwise unreadable)
+                                return false;
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                // marker genuinely absent -> keep checking other markers
+                            }
+                            Err(err) => {
+                                // exclusion check failed -> fail closed + report loudly
+                                log::error!(
+                                    "exclude-if-present: cannot check marker `{}` of `{}` \
+                                     ({err}); excluding `{}` to avoid backing up data \
+                                     that may be marked for exclusion",
+                                    marker.display(),
+                                    entry.path().display(),
+                                    entry.path().display()
+                                );
+                                return false;
+                            }
+                        }
+                    }
                 }
 
-                // exclude-if-xattr: skip entries that have a matching xattr
+                // exclude-if-xattr: skip entries that have a matching xattr.
+                // On an xattr::list error, fail closed (exclude) + report loudly
+                // instead of warn-and-include.
                 #[cfg(not(any(windows, target_os = "openbsd")))]
                 if xattr::SUPPORTED_PLATFORM && !exclude_if_xattr.is_empty() {
                     match xattr::list(entry.path()) {
@@ -198,10 +236,14 @@ impl LocalSource {
                             }
                         }
                         Err(err) => {
-                            warn!(
-                                "Error reading xattrs for {}, not excluding: {err}",
+                            log::error!(
+                                "exclude-if-xattr: cannot read xattrs of `{}` ({err}); \
+                                 excluding `{}` to avoid backing up data that may be \
+                                 marked for exclusion",
+                                entry.path().display(),
                                 entry.path().display()
                             );
+                            return false;
                         }
                     }
                 }
@@ -369,7 +411,9 @@ impl Iterator for LocalSourceWalker {
     }
 }
 
-#[cfg(test)]
+// On Windows a listing carries each entry's metadata, so an entry removed after
+// its listing still maps, and there is no error to name its type.
+#[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
 
