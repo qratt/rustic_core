@@ -367,17 +367,22 @@ impl<BE: DecryptWriteBackend> Packer<BE> {
 
     /// Finalizes the packer and does cleanup
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// * If the channel could not be dropped
+    /// * If the worker thread died without reporting its status (e.g. it
+    ///   panicked), which would otherwise surface as a secondary panic on the
+    ///   channel receive.
     pub fn finalize(self) -> RusticResult<PackerStats> {
         // cancel channel
         drop(self.sender);
         // wait for items in channel to be processed
-        let status = self
-            .finish
-            .recv()
-            .expect("Should be able to receive from channel to finalize packer.");
+        let status = self.finish.recv().map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::Internal,
+                "The packer worker thread did not report a status (it may have panicked).",
+                err,
+            )
+        })?;
         drop(self.thread);
         status
     }
@@ -890,14 +895,22 @@ impl Actor {
 
     /// Finalizes the actor and does cleanup
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// * If the receiver is not present
+    /// * If the indexer thread died without reporting its status (e.g. it
+    ///   panicked), which would otherwise surface as a secondary panic on the
+    ///   channel receive.
     fn finalize(self) -> RusticResult<()> {
         // cancel channel
         drop(self.sender);
         // wait for items in channel to be processed
-        let status = self.finish.recv().unwrap();
+        let status = self.finish.recv().map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::Internal,
+                "The indexer thread did not report a status (it may have panicked).",
+                err,
+            )
+        })?;
         drop(self.thread);
         status
     }
@@ -1284,6 +1297,65 @@ mod tests {
             }
         }
 
+        /// A backend whose pack write panics (simulating an internal failure
+        /// that kills the packer worker thread without it reporting a status).
+        #[derive(Debug, Default, Clone)]
+        struct PanickingWriteBackend;
+
+        impl ReadBackend for PanickingWriteBackend {
+            fn location(&self) -> String {
+                "panicking".to_string()
+            }
+
+            fn list_with_size(&self, _tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
+                Ok(Vec::new())
+            }
+
+            fn read_full(&self, _tpe: FileType, _id: &Id) -> RusticResult<Bytes> {
+                Ok(Bytes::new())
+            }
+
+            fn read_partial(
+                &self,
+                _tpe: FileType,
+                _id: &Id,
+                _cacheable: bool,
+                _offset: u32,
+                _length: u32,
+            ) -> RusticResult<Bytes> {
+                Ok(Bytes::new())
+            }
+
+            fn warmup_path(&self, _tpe: FileType, id: &Id) -> String {
+                id.to_hex().to_string()
+            }
+        }
+
+        impl WriteBackend for PanickingWriteBackend {
+            fn write_bytes(
+                &self,
+                tpe: FileType,
+                _id: &Id,
+                _cacheable: bool,
+                _content: BytesList,
+            ) -> RusticResult<()> {
+                if tpe == FileType::Pack {
+                    panic!("simulated packer worker-thread failure");
+                }
+                Ok(())
+            }
+
+            fn remove(&self, _tpe: FileType, _id: &Id, _cacheable: bool) -> RusticResult<()> {
+                Ok(())
+            }
+        }
+
+        fn panicking_packer() -> Packer<DecryptBackend<Key>> {
+            let be = DecryptBackend::new(Arc::new(PanickingWriteBackend), Key::new());
+            let indexer = Indexer::new(be.clone()).into_shared();
+            Packer::new(be, BlobType::Data, indexer, PackSizer::fixed(1000)).unwrap()
+        }
+
         fn packer_on(backend: &Arc<SlowPackBackend>) -> Packer<DecryptBackend<Key>> {
             let be = DecryptBackend::new(backend.clone(), Key::new());
             let indexer = Indexer::new(be.clone()).into_shared();
@@ -1314,6 +1386,27 @@ mod tests {
                 backend.pack_writes_done.load(Ordering::SeqCst),
                 done_at_return
             );
+        }
+
+        /// If the packer worker thread dies without reporting a status (here:
+        /// the backend's pack write panics), `finalize` must return a clean
+        /// error - not panic on the channel receive (the rustic_core#209 class).
+        #[test]
+        fn finalize_returns_error_when_worker_thread_dies() {
+            let packer = panicking_packer();
+            // one blob is enough to trigger a pack write (which panics)
+            let data = Bytes::from(vec![7u8; 2000]);
+            let id = BlobId::from(hash(&data));
+            _ = packer.add(data, id);
+
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| packer.finalize()));
+            // finalize itself must not panic; it returns Err.
+            assert!(
+                result.is_ok(),
+                "finalize must not panic when the worker thread dies"
+            );
+            assert!(result.unwrap().is_err(), "finalize must report the failure");
         }
 
         #[test]
