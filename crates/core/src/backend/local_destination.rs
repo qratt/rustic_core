@@ -1,8 +1,8 @@
 #[cfg(not(windows))]
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::PermissionsExt;
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     num::TryFromIntError,
     path::{Path, PathBuf},
@@ -15,14 +15,21 @@ use filetime::{FileTime, set_symlink_file_times};
 use log::warn;
 #[cfg(not(windows))]
 use nix::errno::Errno;
+use nix::fcntl::OFlag;
+#[cfg(windows)]
+use nix::sys::stat::mknod;
 #[cfg(not(windows))]
-use nix::sys::stat::{Mode, SFlag, mknod};
+use nix::sys::stat::{Mode, SFlag};
 #[cfg(not(windows))]
 use nix::{
     fcntl::{AT_FDCWD, AtFlags},
     unistd::{Gid, Uid, fchownat},
 };
+#[cfg(windows)]
+#[cfg(windows)]
 use same_file::is_same_file;
+#[cfg(windows)]
+use std::fs::OpenOptions;
 
 #[cfg(not(windows))]
 use crate::backend::ignore::mapper::nix_mapper::map_mode_from_go;
@@ -67,6 +74,8 @@ pub enum LocalDestinationErrorKind {
     DirectoryCreationFailed(std::io::Error),
     /// item path `{0:?}` contains invalid components or escapes destination
     ItemPathEscapesDestination(PathBuf),
+    /// destination path `{0:?}` contains a symlink component; refusing to follow it
+    SymlinkInDestinationPath(PathBuf),
     /// file `{0:?}` should have a parent
     FileDoesNotHaveParent(PathBuf),
     #[cfg(any(
@@ -246,6 +255,24 @@ impl LocalDestination {
         Ok(res)
     }
 
+    /// Destination base directory and relative item for `item`, honoring the
+    /// single-file destination mode (`is_file` addresses the base path itself).
+    fn dest_parts(&self, item: impl AsRef<Path>) -> LocalDestinationResult<(PathBuf, PathBuf)> {
+        let item = item.as_ref();
+        if self.is_file {
+            let filename = self.path.clone();
+            let parent = filename
+                .parent()
+                .ok_or_else(|| LocalDestinationErrorKind::FileDoesNotHaveParent(filename.clone()))?
+                .to_path_buf();
+            let name = filename.file_name().ok_or_else(|| {
+                LocalDestinationErrorKind::FileDoesNotHaveParent(filename.clone())
+            })?;
+            return Ok((parent, name.into()));
+        }
+        Ok((self.path.clone(), item.to_path_buf()))
+    }
+
     /// Remove the given directory (relative to the base path)
     ///
     /// # Arguments
@@ -299,9 +326,25 @@ impl LocalDestination {
     ///
     /// This will create the directory structure recursively.
     pub(crate) fn create_dir(&self, item: impl AsRef<Path>) -> LocalDestinationResult<()> {
-        let dirname = self.path(item)?;
-        fs::create_dir_all(dirname).map_err(LocalDestinationErrorKind::DirectoryCreationFailed)?;
-        Ok(())
+        #[cfg(all(unix, not(windows)))]
+        {
+            let (base, rel) = self.dest_parts(item.as_ref())?;
+            no_follow::create_dir_all(&base, &rel).map_err(|err| {
+                if no_follow::is_symlink_violation(err) {
+                    LocalDestinationErrorKind::SymlinkInDestinationPath(rel.clone())
+                } else {
+                    LocalDestinationErrorKind::DirectoryCreationFailed(err.into())
+                }
+            })?;
+            Ok(())
+        }
+        #[cfg(not(all(unix, not(windows))))]
+        {
+            let dirname = self.path(item)?;
+            fs::create_dir_all(dirname)
+                .map_err(LocalDestinationErrorKind::DirectoryCreationFailed)?;
+            Ok(())
+        }
     }
 
     /// Set changed and modified times for `item` (relative to the base path) utilizing the file metadata
@@ -633,19 +676,42 @@ impl LocalDestination {
         item: impl AsRef<Path>,
         size: u64,
     ) -> LocalDestinationResult<()> {
-        let filename = self.path(item)?;
-        let dir = filename
-            .parent()
-            .ok_or_else(|| LocalDestinationErrorKind::FileDoesNotHaveParent(filename.clone()))?;
-        fs::create_dir_all(dir).map_err(LocalDestinationErrorKind::DirectoryCreationFailed)?;
-
-        OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(filename)
-            .map_err(LocalDestinationErrorKind::OpeningFileFailed)?
-            .set_len(size)
+        #[cfg(all(unix, not(windows)))]
+        let file = {
+            let (base, rel) = self.dest_parts(item.as_ref())?;
+            let map = |err: Errno| {
+                if no_follow::is_symlink_violation(err) {
+                    LocalDestinationErrorKind::SymlinkInDestinationPath(rel.clone())
+                } else {
+                    LocalDestinationErrorKind::OpeningFileFailed(err.into())
+                }
+            };
+            if let Some(parent) = rel.parent() {
+                no_follow::create_dir_all(&base, parent).map_err(&map)?;
+            }
+            no_follow::open(
+                &base,
+                &rel,
+                OFlag::O_CREAT | OFlag::O_RDWR,
+                Mode::from_bits_truncate(0o666),
+            )
+            .map_err(&map)?
+        };
+        #[cfg(not(all(unix, not(windows))))]
+        let file = {
+            let filename = self.path(item.as_ref())?;
+            let dir = filename.parent().ok_or_else(|| {
+                LocalDestinationErrorKind::FileDoesNotHaveParent(filename.clone())
+            })?;
+            fs::create_dir_all(dir).map_err(LocalDestinationErrorKind::DirectoryCreationFailed)?;
+            OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(filename)
+                .map_err(LocalDestinationErrorKind::OpeningFileFailed)?
+        };
+        file.set_len(size)
             .map_err(LocalDestinationErrorKind::SettingFileLengthFailed)?;
         Ok(())
     }
@@ -693,12 +759,32 @@ impl LocalDestination {
         item: impl AsRef<Path>,
         node: &Node,
     ) -> LocalDestinationResult<()> {
-        let filename = self.path(item)?;
+        let filename = self.path(item.as_ref())?;
+        #[cfg(all(unix, not(windows)))]
+        let (dir, name) = {
+            let (base, rel) = self.dest_parts(item.as_ref())?;
+            no_follow::walk(&base, &rel).map_err(|err| {
+                if no_follow::is_symlink_violation(err) {
+                    LocalDestinationErrorKind::SymlinkInDestinationPath(rel.clone())
+                } else {
+                    LocalDestinationErrorKind::FromErrnoError(err)
+                }
+            })?
+        };
 
         match &node.node_type {
             NodeType::Symlink { .. } => {
                 let linktarget = node.node_type.to_link();
-                symlink(linktarget, &filename).map_err(|err| {
+                #[cfg(all(unix, not(windows)))]
+                no_follow::symlink_at(&dir, name.as_os_str(), linktarget).map_err(|err| {
+                    LocalDestinationErrorKind::SymlinkingFailed {
+                        linktarget: linktarget.to_path_buf(),
+                        filename: filename.clone(),
+                        source: err.into(),
+                    }
+                })?;
+                #[cfg(not(all(unix, not(windows))))]
+                std::os::unix::fs::symlink(linktarget, &filename).map_err(|err| {
                     LocalDestinationErrorKind::SymlinkingFailed {
                         linktarget: linktarget.to_path_buf(),
                         filename,
@@ -730,7 +816,7 @@ impl LocalDestination {
                         source: err,
                     }
                 })?;
-                mknod(&filename, SFlag::S_IFBLK, Mode::empty(), device)
+                no_follow::mknod_at(&dir, name.as_os_str(), SFlag::S_IFBLK, device)
                     .map_err(LocalDestinationErrorKind::FromErrnoError)?;
             }
             NodeType::Chardev { device } => {
@@ -757,15 +843,15 @@ impl LocalDestination {
                         source: err,
                     }
                 })?;
-                mknod(&filename, SFlag::S_IFCHR, Mode::empty(), device)
+                no_follow::mknod_at(&dir, name.as_os_str(), SFlag::S_IFCHR, device)
                     .map_err(LocalDestinationErrorKind::FromErrnoError)?;
             }
             NodeType::Fifo => {
-                mknod(&filename, SFlag::S_IFIFO, Mode::empty(), 0)
+                no_follow::mknod_at(&dir, name.as_os_str(), SFlag::S_IFIFO, 0)
                     .map_err(LocalDestinationErrorKind::FromErrnoError)?;
             }
             NodeType::Socket => {
-                mknod(&filename, SFlag::S_IFSOCK, Mode::empty(), 0)
+                no_follow::mknod_at(&dir, name.as_os_str(), SFlag::S_IFSOCK, 0)
                     .map_err(LocalDestinationErrorKind::FromErrnoError)?;
             }
             _ => {}
@@ -862,12 +948,29 @@ impl LocalDestination {
         offset: u64,
         data: &[u8],
     ) -> LocalDestinationResult<()> {
-        let filename = self.path(item)?;
+        #[cfg(all(unix, not(windows)))]
+        let mut file = {
+            let (base, rel) = self.dest_parts(item.as_ref())?;
+            no_follow::open(
+                &base,
+                &rel,
+                OFlag::O_CREAT | OFlag::O_WRONLY,
+                Mode::from_bits_truncate(0o666),
+            )
+            .map_err(|err| {
+                if no_follow::is_symlink_violation(err) {
+                    LocalDestinationErrorKind::SymlinkInDestinationPath(rel.clone())
+                } else {
+                    LocalDestinationErrorKind::OpeningFileFailed(err.into())
+                }
+            })?
+        };
+        #[cfg(not(all(unix, not(windows))))]
         let mut file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(filename)
+            .open(self.path(item)?)
             .map_err(LocalDestinationErrorKind::OpeningFileFailed)?;
         _ = file
             .seek(SeekFrom::Start(offset))
@@ -896,23 +999,58 @@ impl LocalDestination {
         source_item: impl AsRef<Path>,
         item: impl AsRef<Path>,
     ) -> LocalDestinationResult<()> {
-        let source_path = self.path(source_item)?;
-        let filename = self.path(item)?;
-        let dir = filename
-            .parent()
-            .ok_or_else(|| LocalDestinationErrorKind::FileDoesNotHaveParent(filename.clone()))?;
-        fs::create_dir_all(dir).map_err(LocalDestinationErrorKind::DirectoryCreationFailed)?;
-        link_over_existing(&source_path, &filename).map_err(|err| {
-            LocalDestinationErrorKind::HardLinkingFailed {
-                source_path,
-                filename,
-                source: err,
+        #[cfg(all(unix, not(windows)))]
+        {
+            let src = source_item.as_ref();
+            let dst = item.as_ref();
+            let map = |err: Errno| {
+                if no_follow::is_symlink_violation(err) {
+                    LocalDestinationErrorKind::SymlinkInDestinationPath(dst.to_path_buf())
+                } else {
+                    LocalDestinationErrorKind::HardLinkingFailed {
+                        source_path: src.to_path_buf(),
+                        filename: dst.to_path_buf(),
+                        source: err.into(),
+                    }
+                }
+            };
+            let (base_src, rel_src) = self.dest_parts(src)?;
+            let (base_dst, rel_dst) = self.dest_parts(dst)?;
+            if let Some(parent) = rel_dst.parent() {
+                no_follow::create_dir_all(&base_dst, parent).map_err(&map)?;
             }
-        })?;
-        Ok(())
+            let (dir_src, name_src) = no_follow::walk(&base_src, &rel_src).map_err(&map)?;
+            let (dir_dst, name_dst) = no_follow::walk(&base_dst, &rel_dst).map_err(&map)?;
+            no_follow::hard_link_at(
+                &dir_src,
+                name_src.as_os_str(),
+                &dir_dst,
+                name_dst.as_os_str(),
+            )
+            .map_err(&map)?;
+            Ok(())
+        }
+        #[cfg(not(all(unix, not(windows))))]
+        {
+            let source_path = self.path(source_item)?;
+            let filename = self.path(item)?;
+            let dir = filename.parent().ok_or_else(|| {
+                LocalDestinationErrorKind::FileDoesNotHaveParent(filename.clone())
+            })?;
+            fs::create_dir_all(dir).map_err(LocalDestinationErrorKind::DirectoryCreationFailed)?;
+            link_over_existing(&source_path, &filename).map_err(|err| {
+                LocalDestinationErrorKind::HardLinkingFailed {
+                    source_path,
+                    filename,
+                    source: err,
+                }
+            })?;
+            Ok(())
+        }
     }
 }
 
+#[cfg(windows)]
 /// Hardlink `filename` to `source`, replacing a different entry that sits at `filename`.
 ///
 /// # Arguments
@@ -937,10 +1075,164 @@ fn link_over_existing(source: &Path, filename: &Path) -> std::io::Result<()> {
     }
 }
 
+/// No-follow destination path operations (`rustic_core#646`).
+///
+/// Every component of a destination item is opened relative to a held directory
+/// file descriptor with `O_NOFOLLOW`, so a symlink swapped into the destination
+/// path while a restore runs fails the entry instead of redirecting writes
+/// outside the destination. Metadata operations (times, permissions, ownership,
+/// xattrs) still address entries by path and remain subject to the same swap;
+/// they are intentionally out of scope here.
+#[cfg(all(unix, not(windows)))]
+mod no_follow {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::io::{AsFd, OwnedFd};
+    use std::path::{Component, Path};
+
+    use nix::Result;
+    use nix::errno::Errno;
+    use nix::fcntl::{AT_FDCWD, AtFlags, OFlag, openat};
+    use nix::sys::stat::{Mode, SFlag, dev_t, fstatat, mkdirat, mknodat};
+    use nix::unistd::{UnlinkatFlags, linkat, symlinkat, unlinkat};
+
+    fn dir_open() -> OFlag {
+        OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC
+    }
+
+    /// Whether `err` came from refusing to follow a symlink in a destination path.
+    pub fn is_symlink_violation(err: Errno) -> bool {
+        matches!(err, Errno::ELOOP | Errno::ENOTDIR)
+    }
+
+    /// Open the destination root (user-given, followed once).
+    fn root_dir(base: &Path) -> Result<OwnedFd> {
+        // create the destination root if missing, as the path-based code did via
+        // `fs::create_dir_all` on every entry (O_DIRECTORY|O_CREAT is EINVAL on
+        // current kernels, hence mkdir-then-open)
+        match openat(
+            AT_FDCWD,
+            base,
+            OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => Ok(fd),
+            Err(Errno::ENOENT) => {
+                match mkdirat(AT_FDCWD, base, Mode::from_bits_truncate(0o777)) {
+                    Ok(()) | Err(Errno::EEXIST) => {}
+                    Err(err) => return Err(err),
+                }
+                openat(
+                    AT_FDCWD,
+                    base,
+                    OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Walk `item` relative to `root` without following symlinks; returns the fd of
+    /// `item`'s parent directory and `item`'s final component.
+    pub fn walk(root: &Path, item: &Path) -> Result<(OwnedFd, OsString)> {
+        let mut dir = root_dir(root)?;
+        let mut comps = item.components().peekable();
+        let mut last = item.as_os_str();
+        while let Some(comp) = comps.next() {
+            let name = match comp {
+                Component::Normal(name) => name,
+                Component::CurDir => continue,
+                _ => return Err(Errno::EINVAL),
+            };
+            if comps.peek().is_none() {
+                last = name;
+                break;
+            }
+            dir = openat(dir, name, dir_open(), Mode::empty())?;
+        }
+        Ok((dir, last.to_os_string()))
+    }
+
+    /// Open `item` relative to `root` without following symlinks.
+    pub fn open(root: &Path, item: &Path, flags: OFlag, mode: Mode) -> Result<std::fs::File> {
+        let (dir, name) = walk(root, item)?;
+        Ok(std::fs::File::from(openat(
+            dir,
+            name.as_os_str(),
+            flags | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            mode,
+        )?))
+    }
+
+    /// Create `item` and all its parent directories relative to `root`, recursively,
+    /// without following symlinks.
+    pub fn create_dir_all(root: &Path, item: &Path) -> Result<()> {
+        let mut dir = root_dir(root)?;
+        for comp in item.components() {
+            let name = match comp {
+                Component::Normal(name) => name,
+                Component::CurDir => continue,
+                _ => return Err(Errno::EINVAL),
+            };
+            match mkdirat(&dir, name, Mode::from_bits_truncate(0o777)) {
+                Ok(()) | Err(Errno::EEXIST) => {}
+                Err(err) => return Err(err),
+            }
+            dir = openat(&dir, name, dir_open(), Mode::empty())?;
+        }
+        Ok(())
+    }
+
+    /// Create `item` as a symlink to `target`, under the already-opened `dir`.
+    pub fn symlink_at(dir: &OwnedFd, name: &OsStr, target: &Path) -> Result<()> {
+        symlinkat(target, dir, name)
+    }
+
+    /// Create `item` as a special file under the already-opened `dir`.
+    pub fn mknod_at(dir: &OwnedFd, name: &OsStr, sflag: SFlag, dev: dev_t) -> Result<()> {
+        mknodat(dir, name, sflag, Mode::empty(), dev)
+    }
+
+    /// Hardlink `source` onto `item`, both under already-opened parent dirs, replacing
+    /// a different entry that sits at `item` (unless it already is the same hardlink).
+    pub fn hard_link_at(
+        dir_src: &OwnedFd,
+        name_src: &OsStr,
+        dir_dst: &OwnedFd,
+        name_dst: &OsStr,
+    ) -> Result<()> {
+        match linkat(
+            dir_src.as_fd(),
+            name_src,
+            dir_dst.as_fd(),
+            name_dst,
+            AtFlags::empty(),
+        ) {
+            Ok(()) => Ok(()),
+            Err(Errno::EEXIST) => {
+                let dst = fstatat(dir_dst.as_fd(), name_dst, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+                let src = fstatat(dir_src.as_fd(), name_src, AtFlags::empty())?;
+                if dst.st_dev == src.st_dev && dst.st_ino == src.st_ino {
+                    return Ok(());
+                }
+                unlinkat(dir_dst.as_fd(), name_dst, UnlinkatFlags::NoRemoveDir)?;
+                linkat(
+                    dir_src.as_fd(),
+                    name_src,
+                    dir_dst.as_fd(),
+                    name_dst,
+                    AtFlags::empty(),
+                )
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+    use std::os::unix::fs::symlink;
     use tempfile::tempdir;
 
     #[test]
@@ -953,6 +1245,49 @@ mod tests {
         assert!(dest.hard_link("canonical", "link").is_err());
 
         assert!(temp.path().join("link").is_dir());
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(all(unix, not(windows)))]
+    fn write_at_refuses_symlinked_destination_component() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let temp = tempdir()?;
+        let trap = temp.path().join("trap");
+        fs::create_dir(&trap)?;
+        let dest = LocalDestination::new(temp.path().to_str().unwrap(), false, false)?;
+        // a symlink swapped into the destination path (rustic_core#646)
+        symlink(&trap, temp.path().join("sub"))?;
+
+        let err = dest.write_at("sub/f.txt", 0, b"payload").unwrap_err();
+        assert!(
+            matches!(err, LocalDestinationErrorKind::SymlinkInDestinationPath(_)),
+            "{err:?}"
+        );
+        assert_eq!(
+            fs::read_dir(&trap)?.count(),
+            0,
+            "write escaped through the symlink"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(all(unix, not(windows)))]
+    fn create_dir_refuses_symlinked_destination_component() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let temp = tempdir()?;
+        let trap = temp.path().join("trap");
+        fs::create_dir(&trap)?;
+        let dest = LocalDestination::new(temp.path().to_str().unwrap(), false, false)?;
+        symlink(&trap, temp.path().join("sub"))?;
+
+        let err = dest.create_dir("sub/deep").unwrap_err();
+        assert!(
+            matches!(err, LocalDestinationErrorKind::SymlinkInDestinationPath(_)),
+            "{err:?}"
+        );
+        assert_eq!(fs::read_dir(&trap)?.count(), 0);
         Ok(())
     }
 
@@ -973,7 +1308,7 @@ mod tests {
 
     #[test]
     #[cfg(not(windows))]
-    fn hard_link_keeps_the_file_when_a_symlinked_directory_makes_both_paths_one()
+    fn hard_link_refuses_a_symlinked_destination_component_and_keeps_the_file()
     -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempdir()?;
         let dest = LocalDestination::new(temp.path().to_str().unwrap(), false, false)?;
@@ -981,7 +1316,15 @@ mod tests {
         symlink("real", temp.path().join("alias"))?;
         fs::write(temp.path().join("real/canonical"), "restored")?;
 
-        dest.hard_link("real/canonical", "alias/canonical")?;
+        // rustic_core#646: a symlink component in the destination path is refused
+        // instead of being followed (previously the link landed through the symlink)
+        let err = dest
+            .hard_link("real/canonical", "alias/canonical")
+            .unwrap_err();
+        assert!(
+            matches!(err, LocalDestinationErrorKind::SymlinkInDestinationPath(_)),
+            "{err:?}"
+        );
 
         assert_eq!(
             fs::read_to_string(temp.path().join("real/canonical"))?,
@@ -990,6 +1333,36 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    #[cfg(all(unix, not(windows)))]
+    fn write_at_refuses_an_existing_leaf_symlink_in_the_destination()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempdir()?;
+        let victim_dir = tempdir()?;
+        let victim = victim_dir.path().join("victim.txt");
+        fs::write(&victim, "ORIGINAL")?;
+        let dest = LocalDestination::new(temp.path().to_str().unwrap(), false, false)?;
+        // a planted leaf symlink in the destination: restore must not write
+        // through it (the open once followed the final component)
+        symlink(&victim, temp.path().join("f.txt"))?;
+
+        let err = dest.write_at("f.txt", 0, b"payload").unwrap_err();
+        assert!(
+            matches!(err, LocalDestinationErrorKind::SymlinkInDestinationPath(_)),
+            "{err:?}"
+        );
+        let err = dest.set_length("f.txt", 42).unwrap_err();
+        assert!(
+            matches!(err, LocalDestinationErrorKind::SymlinkInDestinationPath(_)),
+            "{err:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&victim)?,
+            "ORIGINAL",
+            "write escaped through the leaf symlink"
+        );
+        Ok(())
+    }
     #[test]
     #[cfg(not(windows))]
     fn set_permission_leaves_the_target_of_a_symlink_where_the_node_is_not_one()
