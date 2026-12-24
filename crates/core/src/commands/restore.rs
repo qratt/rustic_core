@@ -439,18 +439,18 @@ fn restore_metadata(
                         break;
                     }
                     let (path, node) = dir_stack.pop().unwrap();
-                    set_metadata(dest, opts, &path, &node);
+                    set_metadata(dest, opts, &path, &node)?;
                 }
                 // push current path to the stack
                 dir_stack.push((path, node));
             }
-            _ => set_metadata(dest, opts, &path, &node),
+            _ => set_metadata(dest, opts, &path, &node)?,
         }
     }
 
     // empty dir stack and set metadata
     for (path, node) in dir_stack.into_iter().rev() {
-        set_metadata(dest, opts, &path, &node);
+        set_metadata(dest, opts, &path, &node)?;
     }
 
     Ok(())
@@ -480,15 +480,50 @@ fn hardlink_key(node: &Node) -> Option<HardlinkKey> {
 ///
 /// If the metadata could not be set.
 // TODO: Return a result here, introduce errors and get rid of logging.
+/// Whether the error chain contains an `io::Error` of kind `AlreadyExists`
+/// (re-restore over an existing destination entry).
+fn is_already_exists<E: std::error::Error>(err: &E) -> bool {
+    let mut src = err.source();
+    while let Some(e) = src {
+        if e.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists)
+        {
+            return true;
+        }
+        src = e.source();
+    }
+    false
+}
+
 pub(crate) fn set_metadata(
     dest: &LocalDestination,
     opts: RestoreOptions,
     path: &PathBuf,
     node: &Node,
-) {
+) -> RusticResult<()> {
     debug!("setting metadata for {}", path.display());
-    dest.create_special(path, node)
-        .unwrap_or_else(|_| warn!("restore {}: creating special file failed.", path.display()));
+    // a failed special-file creation leaves the entry missing from the
+    // destination: that is a restore error, not a warning (restic fails
+    // fatally on the same condition); metadata application below stays
+    // best-effort for capability-limited filesystems.
+    if let Err(err) = dest.create_special(path, node) {
+        // re-restores over an existing entry warn and keep it (upstream
+        // semantics); anything else (permissions, unsupported type) leaves
+        // the entry missing and must fail the restore loud
+        if is_already_exists(&err) {
+            warn!(
+                "restore {}: special file already exists, keeping it.",
+                path.display()
+            );
+        } else {
+            return Err(RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to recreate the special file `{path}`.",
+                err,
+            )
+            .attach_context("path", path.display().to_string()));
+        }
+    }
     match (opts.no_ownership, opts.numeric_id) {
         (true, _) => {}
         (false, true) => dest
@@ -509,6 +544,7 @@ pub(crate) fn set_metadata(
         });
     dest.set_times(path, &node.meta)
         .unwrap_or_else(|_| warn!("restore {}: setting file times failed.", path.display()));
+    Ok(())
 }
 
 struct PackInfo {
@@ -934,5 +970,45 @@ impl RestorePlan {
             .map(|((pack, _), _)| *pack)
             .dedup()
             .collect()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::backend::local_destination::LocalDestination;
+    use crate::repofile::{Metadata, Node, NodeType};
+
+    /// A failed special-file creation must surface as a restore error, not a
+    /// warning: the entry would otherwise be missing from the destination
+    /// while restore exits 0 (restic fails fatally on the same condition).
+    /// Deterministic failure: a directory pre-occupies the name (EEXIST),
+    /// independent of mknod privileges.
+    #[test]
+    fn set_metadata_special_failure_is_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("blocker"), b"x").expect("blocker file");
+        let dest = LocalDestination::new(tmp.path().to_str().expect("utf8 path"), true, false)
+            .expect("destination");
+        let node = Node::new_node(
+            std::ffi::OsStr::new("x"),
+            NodeType::Dev {
+                device: (1 << 8) | 3,
+            },
+            Metadata::default(),
+        );
+        // parent component is a regular file -> ENOTDIR, deterministic on
+        // every platform/privilege level
+        let err = set_metadata(
+            &dest,
+            RestoreOptions::default(),
+            &PathBuf::from("blocker/x"),
+            &node,
+        )
+        .expect_err("special-file creation failure must be an error");
+        assert!(
+            err.display_log().contains("special file"),
+            "expected special-file error: {err:?}"
+        );
     }
 }
