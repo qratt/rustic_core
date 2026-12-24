@@ -438,7 +438,18 @@ impl Vfs {
             VfsPath::RusticPath(tree_id, path, _) => {
                 let node = repo.node_from_path(*tree_id, &path)?;
                 if node.is_dir() {
-                    let tree = repo.get_tree(&node.subtree.unwrap())?;
+                    // a dir node without a subtree is a damaged tree (cf. the
+                    // parent-subtree-unwrap fix): report instead of panicking
+                    let Some(subtree) = node.subtree else {
+                        return Err(RusticError::new(
+                            ErrorKind::Vfs,
+                            format!(
+                                "Directory node `{}` has no subtree (damaged tree)",
+                                path.display()
+                            ),
+                        ));
+                    };
+                    let tree = repo.get_tree(&subtree)?;
                     tree.nodes
                 } else {
                     Vec::new()
