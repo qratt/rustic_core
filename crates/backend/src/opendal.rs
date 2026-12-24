@@ -262,17 +262,24 @@ impl OpenDALBackend {
                 RusticError::with_source(ErrorKind::Backend, "Error listong openDAL source.", err)
             })?
             .filter_map(|entry| {
-                // Ignore not needed root path
-                if let Ok(e) = &entry
-                    && e.path() == "/"
-                {
-                    return None;
+                // Listing errors are propagated as errors, so the backup fails loudly
+                // instead of silently committing a snapshot with missing entries.
+                match entry {
+                    // Ignore not needed root path
+                    Ok(e) if e.path() == "/" => None,
+                    entry => Some(entry),
                 }
-                entry
-                    .inspect_err(|err| warn!("ignoring error on openDAL entry: {err}"))
-                    .ok()
             })
-            .collect();
+            .map(|entry| {
+                entry.map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::Backend,
+                        "Error listing openDAL source.",
+                        err,
+                    )
+                })
+            })
+            .collect::<RusticResult<Vec<_>>>()?;
         entries.sort_unstable_by(|e1, e2| e1.path().cmp(e2.path()));
 
         if !excludes.is_empty() {
@@ -758,6 +765,236 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    /// `as_source` must list a healthy source completely and deterministically.
+    ///
+    /// Listing errors are propagated (the old `filter_map(...inspect_err(warn).ok())`
+    /// warn-swallowed them and committed a snapshot with silently missing files at
+    /// rc=0 — upstream rustic#1971 family; the local backup source fails loud on the
+    /// same error). This test pins the healthy-path contract: every non-root entry
+    /// is present, sorted, and the root itself is dropped.
+    #[test]
+    fn source_lists_all_entries_sorted() {
+        let dir =
+            std::env::temp_dir().join(format!("rustic-opendal-source-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("keep.txt"), b"content").unwrap();
+        fs::write(dir.join("sub").join("nested.txt"), b"nested").unwrap();
+
+        let options = BTreeMap::from([("root".to_string(), dir.display().to_string())]);
+        let backend = OpenDALBackend::new("fs", options).unwrap();
+        let source = backend.as_source(&Excludes::default()).unwrap();
+        let paths: Vec<String> = source
+            .entries()
+            .map(|e| e.unwrap().path.to_string_lossy().into_owned())
+            .collect();
+
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            paths,
+            vec![
+                "keep.txt".to_string(),
+                "sub".to_string(),
+                "sub/nested.txt".to_string()
+            ]
+        );
+    }
+
+    /// Deterministic opendal service whose recursive lister yields the root entry
+    /// and then an error, so `as_source`'s error propagation can be tested without
+    /// depending on a real backend's permission behavior (opendal >= 0.60 fs
+    /// silently skips unreadable directories — apache/opendal#7095/#7096).
+    #[allow(clippy::unused_async_trait_impl)] // trait methods must be async even when returning Err immediately
+    mod errsvc {
+        use opendal::raw::{
+            OpCompose, OpCopy, OpCreateDir, OpList, OpPresign, OpRead, OpRename, OpRestore, OpStat,
+            OpWrite, RpCreateDir, RpPresign, RpRename, RpRestore, RpStat, Service, ServiceInfo,
+            oio,
+        };
+        use opendal::{
+            Builder, Capability, Configurator, Error, ErrorKind, Hints, MetadataBuilder,
+            OperationContext, OperatorUri, Result,
+        };
+
+        pub const SCHEME: &str = "rustic-test-errsvc";
+
+        #[derive(Debug)]
+        struct ErrLister {
+            yielded_root: bool,
+        }
+
+        impl oio::List for ErrLister {
+            async fn next(&mut self) -> Result<Option<oio::Entry>> {
+                if !self.yielded_root {
+                    self.yielded_root = true;
+                    return Ok(Some(oio::Entry::new("/", MetadataBuilder::dir().build())));
+                }
+                Err(Error::new(
+                    ErrorKind::Unexpected,
+                    "injected listing failure",
+                ))
+            }
+        }
+
+        #[derive(Debug, Default)]
+        struct ErrService;
+
+        impl Service for ErrService {
+            type Reader = oio::Reader;
+            type Writer = oio::Writer;
+            type Lister = ErrLister;
+            type Deleter = oio::Deleter;
+            type Copier = oio::Copier;
+            type Composer = oio::Composer;
+
+            fn info(&self) -> ServiceInfo {
+                ServiceInfo::new(SCHEME, "/", "")
+            }
+
+            fn capability(&self) -> Capability {
+                Capability::new()
+                    .with_list(true)
+                    .with_list_with_recursive(true)
+            }
+
+            fn hints(&self) -> Hints {
+                Hints::new()
+            }
+
+            async fn create_dir(
+                &self,
+                _: &OperationContext,
+                _: &str,
+                _: OpCreateDir,
+            ) -> Result<RpCreateDir> {
+                Err(Error::new(ErrorKind::Unsupported, "unsupported"))
+            }
+
+            async fn stat(&self, _: &OperationContext, _: &str, _: OpStat) -> Result<RpStat> {
+                Err(Error::new(ErrorKind::Unsupported, "unsupported"))
+            }
+
+            fn read(&self, _: &OperationContext, _: &str, _: OpRead) -> Result<Self::Reader> {
+                Err(Error::new(ErrorKind::Unsupported, "unsupported"))
+            }
+
+            fn write(&self, _: &OperationContext, _: &str, _: OpWrite) -> Result<Self::Writer> {
+                Err(Error::new(ErrorKind::Unsupported, "unsupported"))
+            }
+
+            fn delete(&self, _: &OperationContext) -> Result<Self::Deleter> {
+                Err(Error::new(ErrorKind::Unsupported, "unsupported"))
+            }
+
+            fn list(&self, _: &OperationContext, _: &str, _: OpList) -> Result<Self::Lister> {
+                Ok(ErrLister {
+                    yielded_root: false,
+                })
+            }
+
+            fn copy(
+                &self,
+                _: &OperationContext,
+                _: &str,
+                _: &str,
+                _: OpCopy,
+            ) -> Result<Self::Copier> {
+                Err(Error::new(ErrorKind::Unsupported, "unsupported"))
+            }
+
+            async fn rename(
+                &self,
+                _: &OperationContext,
+                _: &str,
+                _: &str,
+                _: OpRename,
+            ) -> Result<RpRename> {
+                Err(Error::new(ErrorKind::Unsupported, "unsupported"))
+            }
+
+            fn compose(
+                &self,
+                _: &OperationContext,
+                _: &str,
+                _: OpCompose,
+            ) -> Result<oio::Composer> {
+                Err(Error::new(ErrorKind::Unsupported, "unsupported"))
+            }
+
+            async fn restore(
+                &self,
+                _: &OperationContext,
+                _: &str,
+                _: OpRestore,
+            ) -> Result<RpRestore> {
+                Err(Error::new(ErrorKind::Unsupported, "unsupported"))
+            }
+
+            async fn presign(
+                &self,
+                _: &OperationContext,
+                _: &str,
+                _: OpPresign,
+            ) -> Result<RpPresign> {
+                Err(Error::new(ErrorKind::Unsupported, "unsupported"))
+            }
+        }
+
+        #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+        struct ErrConfig;
+
+        impl Configurator for ErrConfig {
+            type Builder = ErrBuilder;
+
+            fn from_uri(_uri: &OperatorUri) -> Result<Self> {
+                Ok(Self)
+            }
+
+            fn into_builder(self) -> Self::Builder {
+                ErrBuilder
+            }
+        }
+
+        #[derive(Debug, Default)]
+        struct ErrBuilder;
+
+        impl Builder for ErrBuilder {
+            type Config = ErrConfig;
+
+            fn build(self) -> Result<impl Service> {
+                Ok(ErrService)
+            }
+        }
+
+        /// Register the scheme once per process (registration replaces, so this
+        /// is idempotent and test-order independent).
+        pub fn register() {
+            use std::sync::Once;
+            static ONCE: Once = Once::new();
+            ONCE.call_once(|| {
+                opendal::OperatorRegistry::get().register::<ErrBuilder>(SCHEME);
+            });
+        }
+    }
+
+    /// `as_source` must propagate per-item listing errors instead of
+    /// warn-swallowing them: the old `filter_map(...inspect_err(warn).ok())`
+    /// committed a snapshot with silently missing files at rc=0 while the local
+    /// backup source fails loud on the same error (upstream rustic#1971 family).
+    #[test]
+    fn source_listing_errors_are_propagated() {
+        errsvc::register();
+        let backend = OpenDALBackend::new(errsvc::SCHEME, BTreeMap::new()).unwrap();
+        let err = backend
+            .as_source(&Excludes::default())
+            .map(|_| ())
+            .expect_err("source listing error must propagate, not be swallowed");
+        assert!(
+            err.to_string().contains("Error listing openDAL source"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
