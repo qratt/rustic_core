@@ -13,9 +13,10 @@ use crate::{
         ModifierAction, ModifierChange, NodeAction, TreeAction, TreeModifier, Visitor,
     },
     blob::tree::{Tree, TreeId},
+    crypto::hasher::hash,
     error::{ErrorKind, RusticError, RusticResult},
     index::ReadGlobalIndex,
-    repofile::{Node, SnapshotFile, StringList, snapshotfile::SnapshotId},
+    repofile::{Node, RepoFile, SnapshotFile, StringList, snapshotfile::SnapshotId},
     repository::{IndexedFull, Repository},
 };
 
@@ -183,6 +184,24 @@ pub(crate) fn repair_snapshots<S: IndexedFull>(
     for mut snap in snapshots {
         let snap_id = snap.id;
         info!("processing snapshot {snap_id}");
+        // G8: verify the snapshot's identity against the RAW backend (not the
+        // cache-first `dbe`), so a warm cache cannot mask a damaged/substituted
+        // backend snapshot file and the recovery command does not report a false
+        // all-clear ("is ok.") for it. The id is the hash of the stored bytes; a
+        // mismatch means the file was substituted, rolled back, or corrupted.
+        // Mirrors `check`'s cache-divergence verification (fix/check-cache-verify-raw)
+        // and the load-path identity check (fix/snapshot-id-verify).
+        let raw_stored = repo
+            .raw_be()
+            .read_full(SnapshotFile::TYPE, &snap_id.into_inner())?;
+        if hash(&raw_stored) != snap_id.into_inner() {
+            return Err(RusticError::new(
+                ErrorKind::Verification,
+                format!(
+                    "snapshot {snap_id} does not match its content in the backend - it was substituted, rolled back, or corrupted; refusing to report it as ok"
+                ),
+            ));
+        }
         // match repair_tree(
         //     repo.dbe(),
         //     opts,

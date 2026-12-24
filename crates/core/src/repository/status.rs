@@ -1,8 +1,10 @@
+use std::sync::Arc;
+
 use bytes::Bytes;
 
 use crate::{
     BlobId, RusticResult,
-    backend::{cache::Cache, decrypt::DecryptBackend},
+    backend::{WriteBackend, cache::Cache, decrypt::DecryptBackend},
     crypto::aespoly1305::Key,
     index::GlobalIndex,
     repofile::{ConfigFile, KeyId},
@@ -56,12 +58,19 @@ pub trait IndexedFull: IndexedIds {
 }
 
 /// Open Status: This repository is open, i.e. the password has been checked and the decryption key is available.
-#[derive(Debug)]
+#[derive(derive_more::Debug)]
 pub struct OpenStatus {
     /// The cache
     pub(super) cache: Option<Cache>,
     /// The [`DecryptBackend`]
     pub(super) dbe: DecryptBackend<Key>,
+    /// The backend stack WITHOUT the cache layer — for integrity verification
+    /// that must observe true backend state (check's cache-divergence comparison;
+    /// `repair snapshots`' snapshot identity verification). Reading through
+    /// `dbe` hits the cache first for cacheable file types and would compare the
+    /// cache against itself / mask backend damage.
+    #[debug(skip)]
+    pub(super) raw_be: Arc<dyn WriteBackend>,
     /// The [`ConfigFile`]
     pub(super) config: ConfigFile,
     /// The [`KeyId`] of the used key

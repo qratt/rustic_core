@@ -549,6 +549,13 @@ impl<S> Repository<S> {
             _ => {}
         }
 
+        // Backend stack WITHOUT the cache layer — for integrity verification that
+        // must observe true backend state (check's cache-divergence comparison;
+        // `repair snapshots`' snapshot identity verification). Captured before
+        // the cache wrap below: reading through `dbe()` would hit the cache first
+        // for cacheable types and mask backend damage.
+        let raw_be = self.be.clone();
+
         let cache = (!self.opts.no_cache)
             .then(|| Cache::new(config.id, self.opts.cache_dir.clone()).ok())
             .flatten();
@@ -567,6 +574,7 @@ impl<S> Repository<S> {
         let open = OpenStatus {
             cache,
             dbe,
+            raw_be,
             config,
             key_id,
         };
@@ -731,6 +739,17 @@ impl<S: Open> Repository<S> {
     // TODO: add documentation!
     pub(crate) fn dbe(&self) -> &DecryptBackend<Key> {
         &self.status.open_status().dbe
+    }
+
+    /// The backend stack WITHOUT the cache layer (integrity verification).
+    ///
+    /// Reading through [`Self::dbe`] hits the cache first for cacheable file
+    /// types (`Snapshot`/`Index`), so verifications that must observe true
+    /// backend state (check's cache-divergence comparison; `repair snapshots`'
+    /// snapshot identity verification) must use this instead.
+    pub(crate) fn raw_be(&self) -> &dyn ReadBackend {
+        let wb: &dyn WriteBackend = &self.status.open_status().raw_be;
+        wb
     }
 
     pub(crate) fn cache(&self) -> Option<&Cache> {
