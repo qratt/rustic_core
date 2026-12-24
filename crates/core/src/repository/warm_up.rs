@@ -212,6 +212,18 @@ fn warm_up_command<S>(
 ) -> RusticResult<()> {
     let use_plural = command.uses_plural_placeholders()?;
 
+    // `Iterator::chunks` panics on a chunk size of 0, and `warm_up_batch` is a
+    // user-settable config value — reject 0 with a clean error instead of
+    // crashing every warm-up command that runs with a non-empty id list.
+    if batch_size == 0 {
+        return Err(RusticError::new(
+            ErrorKind::InvalidInput,
+            "warm-up batch size must be greater than 0",
+        )
+        .attach_context("batch_size", batch_size.to_string())
+        .attach_context("option", "warm-up-batch"));
+    }
+
     let total = ids.len();
 
     let p = repo.progress_counter(&match ty {
