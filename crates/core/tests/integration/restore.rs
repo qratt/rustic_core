@@ -5,6 +5,7 @@ use std::os::unix::fs::MetadataExt;
 
 use anyhow::Result;
 use pretty_assertions::assert_eq;
+use rand::Rng;
 use rstest::rstest;
 use tempfile::tempdir;
 
@@ -121,6 +122,50 @@ fn test_restore_damaged_pack_returns_error() -> Result<()> {
     be.write_bytes(FileType::Pack, &entry.pack, false, pack.into())?;
 
     let restore_dir = tempdir()?;
+    assert!(restore_into(&repo, "latest:test", restore_dir.path()).is_err());
+    Ok(())
+}
+
+/// A backend that truncates the tail of a large (coalesced) pack read (short /
+/// torn read, lying range response — the REST `short-range` fault shape,
+/// verified against a real REST backend: released `rustic_core` `0.14.0`
+/// `restore.rs:654` panics "range end index 222650 out of range for slice of
+/// length 172005") must make `restore` return an error, not panic in the blob
+/// slice. The leading blobs of the coalesced read stay decryptable; a later
+/// blob's slice runs past the returned length. On `main` this test panics
+/// (restore.rs:680 "range end index 750135 out of range for slice of length
+/// 600135"); with the guard it is a clean error.
+#[test]
+fn test_restore_truncated_pack_read_returns_error() -> Result<()> {
+    let src = tempdir()?;
+    for (name, size) in [
+        ("a.bin", 300_000usize),
+        ("b.bin", 250_000),
+        ("c.bin", 200_000),
+    ] {
+        // incompressible content: a constant-byte file compresses to almost
+        // nothing, so the pack read stays tiny and never reaches the slice;
+        // random bytes keep the pack large and the read coalesced
+        let mut bytes = vec![0u8; size];
+        rand::rng().fill_bytes(bytes.as_mut_slice());
+        fs::write(src.path().join(name), bytes)?;
+    }
+
+    let be = Arc::new(InMemoryBackend::new().with_truncated_large_pack_reads(100_000, 150_000));
+    let backends = RepositoryBackends::new(be, None);
+    let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &backends)?.init(
+        &Credentials::Masterkey(MasterKey::new()),
+        &KeyOptions::default(),
+        &ConfigOptions::default(),
+    )?;
+    let repo = repo.to_indexed_ids()?;
+    let opts = BackupOptions::default().as_path(PathBuf::from("test"));
+    let paths = PathList::from_iter(Some(src.path().to_path_buf()));
+    _ = repo.backup(&opts, &paths, SnapshotFile::default())?;
+    let repo = repo.to_indexed()?;
+
+    let restore_dir = tempdir()?;
+    // must be an Err (clean failure), not a panic
     assert!(restore_into(&repo, "latest:test", restore_dir.path()).is_err());
     Ok(())
 }
