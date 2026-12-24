@@ -277,9 +277,16 @@ impl Parent {
     ) -> Result<ItemWithParent<O>, TreeStackEmptyError> {
         let result = match item {
             TreeType::NewTree((path, node, tree)) => {
-                let parent_result = self
-                    .is_parent(&node, &tree)
-                    .map(|node| node.subtree.unwrap());
+                let parent_result = match self.is_parent(&node, &tree) {
+                    // a parent dir node without subtree (damaged parent tree)
+                    // cannot provide a usable parent: re-archive instead of
+                    // panicking
+                    ParentResult::Matched(node) => node
+                        .subtree
+                        .map_or(ParentResult::NotMatched, ParentResult::Matched),
+                    ParentResult::NotFound => ParentResult::NotFound,
+                    ParentResult::NotMatched => ParentResult::NotMatched,
+                };
                 self.set_dir(be, index, &tree);
                 TreeType::NewTree((path, node, parent_result))
             }
