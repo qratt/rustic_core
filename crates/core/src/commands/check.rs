@@ -702,9 +702,7 @@ fn check_trees<S: Open>(
 ///
 /// * If the pack is invalid
 ///
-/// # Panics
-///
-/// * If zstd decompression fails.
+#[allow(clippy::too_many_lines)] // grew by the decompress-failure arm; keep the diff minimal
 fn check_pack(
     be: &impl DecryptReadBackend,
     index_pack: IndexPack,
@@ -741,7 +739,19 @@ fn check_pack(
 
             // TODO: this is identical to backend/decrypt.rs; unify these two parts!
             if let Some(length) = blob.uncompressed_length {
-                blob_data = decode_all(&*blob_data).unwrap();
+                // a crypto-valid but malformed compressed payload (crafted
+                // repo) must be reported, not panic
+                match decode_all(&*blob_data) {
+                    Ok(data) => blob_data = data,
+                    Err(source) => {
+                        collector.add_error(CheckError::PackBlobDecompressFailed {
+                            id,
+                            blob_id,
+                            source: RusticError::from(ErrorKind::Internal, source).ask_report(),
+                        });
+                        continue;
+                    }
+                }
                 if blob_data.len() != length.get() as usize {
                     collector.add_error(CheckError::PackBlobLengthMismatch { id, blob_id });
                 }
@@ -949,6 +959,12 @@ pub enum CheckError {
         blob_id: BlobId,
         comp_id: BlobId,
     },
+    /// pack {id}, blob {blob_id}: decompression failed: {source}
+    PackBlobDecompressFailed {
+        id: PackId,
+        blob_id: BlobId,
+        source: Box<RusticError>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1144,5 +1160,100 @@ mod tests {
         run_with("5/5");
 
         assert!(all_packs.is_empty());
+    }
+
+    /// A crypto-valid but malformed compressed payload (a crafted repo whose
+    /// pack blob claims `uncompressed_length` but whose decrypted bytes are not
+    /// valid zstd) must be **reported**, not panic. On main `check_pack` did
+    /// `decode_all(..).unwrap()` -> panic; with the fix it collects
+    /// `PackBlobDecompressFailed` and skips the blob's hash/length checks.
+    /// RED on pristine main (the test panics inside `check_pack`); GREEN here.
+    #[test]
+    fn test_check_pack_reports_decompress_failure_instead_of_panicking() {
+        use crate::{
+            backend::{
+                MockBackend,
+                decrypt::{DecryptBackend, DecryptWriteBackend},
+            },
+            crypto::aespoly1305::Key,
+        };
+        use std::{
+            num::NonZeroU32,
+            sync::{Arc, Mutex},
+        };
+
+        let key = Key::new();
+
+        // Encrypt a *non-zstd* plaintext with the repo key (zstd disabled) so the
+        // stored blob is AEAD(bad-zstd-bytes). `hash_write_full` is the public
+        // encrypt+store entry point; capture what it writes to the inner backend.
+        let bad_zstd: Vec<u8> = b"this is not a valid zstd stream".to_vec();
+        let captured: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let cap = captured.clone();
+            let mut enc_mock = MockBackend::new();
+            let _ =
+                enc_mock
+                    .expect_write_bytes()
+                    .returning(move |_tpe, _id, _cacheable, content| {
+                        {
+                            let mut buf = cap.lock().unwrap();
+                            for b in content.into_vec() {
+                                buf.extend_from_slice(&b);
+                            }
+                        }
+                        Ok(())
+                    });
+            let mut enc = DecryptBackend::new(Arc::new(enc_mock), key);
+            enc.set_zstd(None);
+            let _ = enc.hash_write_full(FileType::Pack, &bad_zstd);
+        }
+        let encrypted = captured.lock().unwrap().clone();
+        assert!(
+            !encrypted.is_empty(),
+            "hash_write_full must have stored bytes"
+        );
+
+        // The checking backend has zstd enabled and serves the AEAD bytes for the
+        // pack, so check_pack decrypts them to bad-zstd and tries decode_all.
+        let payload = encrypted.clone();
+        let mut check_mock = MockBackend::new();
+        let _ =
+            check_mock
+                .expect_read_partial()
+                .returning(move |_tpe, _id, _cacheable, _off, _len| {
+                    Ok(bytes::Bytes::from(payload.clone()))
+                });
+        let mut be = DecryptBackend::new(Arc::new(check_mock), key);
+        be.set_zstd(Some(0));
+
+        // One pack with a single blob whose location claims an uncompressed
+        // length (=> check_pack will attempt decode_all on the decrypted bytes).
+        let pack_id = PackId::from(Id::random());
+        let mut pack = IndexPack {
+            id: pack_id,
+            // generous size so the trailing pack-header read window
+            // (size - header_len - 4) does not underflow; the mock serves the
+            // same payload for every read range, so the blob read at offset 0
+            // still gets the AEAD bytes.
+            size: Some(u32::try_from(encrypted.len()).expect("len fits u32") + 256),
+            ..Default::default()
+        };
+        pack.add(
+            BlobId::from(Id::random()),
+            BlobType::Data,
+            0,
+            u32::try_from(encrypted.len()).expect("len fits u32"),
+            NonZeroU32::new(999),
+        );
+
+        let collector = CheckResultsCollector::default();
+        // On main this panics (decode_all unwrap). With the fix it returns Ok and
+        // records a decompress failure.
+        check_pack(&be, pack, &Progress::hidden(), &collector).expect("check_pack must not error");
+        assert!(
+            collector.into_check_results().is_ok().is_err(),
+            "a malformed compressed blob must be reported as a check error"
+        );
     }
 }
