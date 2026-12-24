@@ -321,14 +321,7 @@ impl Iterator for LocalSourceWalker {
     type Item = RusticResult<ReadSourceEntry<OpenFile>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match self.walker.next() {
-            // ignore root dir, i.e. an entry with depth 0 of type dir
-            Some(Ok(entry)) if entry.depth() == 0 && entry.file_type().unwrap().is_dir() => {
-                self.walker.next()
-            }
-            item => item,
-        }
-        .map(|e| {
+        self.walker.next().map(|e| {
             let entry = e.map_err(|err| {
                 let path = ignore_error_path(&err);
                 let rustic_err = if path.is_some() {
