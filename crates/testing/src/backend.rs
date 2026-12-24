@@ -52,6 +52,46 @@ pub mod in_memory_backend {
                 warm: RwLock::new(EnumMap::from_fn(|_| BTreeSet::new())),
             }
         }
+
+        /// Overwrite an existing object with `damaged` bytes of the SAME length,
+        /// simulating a same-size corruption (torn write / bit-rot) on one tier
+        /// of a hot/cold repository. The id is unchanged, so the stored bytes no
+        /// longer hash to the id — exactly the damage `get_missing_files` must
+        /// detect by content comparison.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if the object is absent, or if `damaged` has a
+        /// different length than the stored object (a length change would be
+        /// caught by the pre-existing size check, not this helper's purpose).
+        ///
+        /// # Panics
+        ///
+        /// Panics if the internal lock is poisoned.
+        pub fn corrupt_object(
+            &self,
+            tpe: FileType,
+            id: &Id,
+            damaged: Bytes,
+        ) -> RusticResult<()> {
+            let mut map = self.map.write().unwrap();
+            let result = (|| -> RusticResult<()> {
+                let entry = map[tpe].get_mut(id).ok_or_else(|| {
+                    RusticError::new(ErrorKind::Backend, "ID `{id}` does not exist.")
+                        .attach_context("id", id.to_string())
+                })?;
+                if entry.len() != damaged.len() {
+                    return Err(RusticError::new(
+                        ErrorKind::Backend,
+                        "corrupt_object: length differs (use remove+write for size changes).",
+                    ));
+                }
+                *entry = damaged;
+                Ok(())
+            })();
+            drop(map);
+            result
+        }
     }
 
     impl Default for InMemoryBackend {
@@ -161,12 +201,12 @@ pub mod in_memory_backend {
                 bytes.extend_from_slice(input);
             }
             let bytes = bytes.freeze();
-            if self.map.write().unwrap()[tpe].insert(*id, bytes).is_some() {
-                return Err(
-                    RusticError::new(ErrorKind::Backend, "ID `{id}` already exists.")
-                        .attach_context("id", id.to_string()),
-                );
-            }
+            // Overwrite semantics, matching the real backends (local uses
+            // create+truncate, opendal/rest overwrite on write). Repairing a
+            // damaged hot/cold tier re-writes an id that already exists on the
+            // target, so a test backend that rejects existing ids would diverge
+            // from production and fail the content-verify repair path.
+            _ = self.map.write().unwrap()[tpe].insert(*id, bytes);
 
             Ok(())
         }
@@ -182,3 +222,4 @@ pub mod in_memory_backend {
         }
     }
 }
+

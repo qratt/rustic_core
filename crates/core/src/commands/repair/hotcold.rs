@@ -7,6 +7,7 @@ use crate::{
     ALL_FILE_TYPES, ErrorKind, FileType, Id, Progress, ReadBackend, Repository, RusticError,
     RusticResult, WriteBackend,
     backend::decrypt::DecryptReadBackend,
+    crypto::hasher::hash,
     repofile::{BlobType, IndexFile, PackId},
     repository::{Open, warm_up::warm_up_wait},
 };
@@ -123,9 +124,22 @@ pub(crate) fn get_tree_packs<S: Open>(repo: &Repository<S>) -> RusticResult<BTre
 
 /// Find missing files in the hot or cold part of a repository
 ///
+/// A file counts as *missing* on one side when the other side has it but this
+/// side does not, OR when the hot copy's bytes no longer hash to its id — a
+/// same-size corruption on the hot tier (torn write / bit-rot) whose cold twin
+/// is intact. A damaged hot file is reported as missing on the hot side so it is
+/// re-copied from the durable cold tier; the healthy side is never overwritten.
+///
+/// All repository file types are content-addressed (the id is the hash of the
+/// stored bytes), including pack files — a pack id hashes the whole stored pack
+/// (its blob chunks plus the encrypted header/trailer tile the file exactly), so
+/// a whole-file hash validates a pack too. Only the **hot** tier is verified
+/// here; the cold tier is not read (it would require warm-up) and is the durable
+/// source of truth.
+///
 /// # Returns
 ///
-/// A tuble containing missing ids in the hot part; the corresponding total size; missing ids in the cold part; the corresponding total size.
+/// A tuple containing missing ids in the hot part; the corresponding total size; missing ids in the cold part; the corresponding total size.
 pub(crate) fn get_missing_files<S>(
     repo: &Repository<S>,
     file_type: FileType,
@@ -150,23 +164,49 @@ pub(crate) fn get_missing_files<S>(
         .collect();
     p.finish();
 
-    let common: BTreeSet<_> = hot_files
-            .iter()
-            .filter_map(|(id, size_hot)| match cold_files.get(id) {
-                Some(size_cold) if size_cold == size_hot => Some(*id),
-                Some(size_cold) => {
-                     warn!("sizes mismatch: type {file_type:?}, id: {id}, size hot: {size_hot}, size cold: {size_cold}. Ignoring...");
-                    None
-                }
-                None => None,
-            })
-            .collect();
+    // Decide which common ids are healthy. ALL repository file types are
+    // content-addressed: the id is the hash of the stored (encrypted) bytes.
+    // For content-addressed types (Index, Key, Config, Snapshot — saved via
+    // `save_file`/`hash_write_full`) and for pack files alike, a side whose
+    // bytes hash to the id is healthy. (A pack id is the hash over the whole
+    // stored pack — its blob chunks plus the encrypted header/trailer tile the
+    // file exactly — so it equals the whole-file hash; verified empirically.) A
+    // same-size corruption (torn write / bit-rot) breaks the hash and is
+    // detected here; the damaged hot tier is refreshed from the durable cold
+    // tier. This closes the gap where the old size+presence gate considered a
+    // same-size-corrupt hot file present and healthy, so it was never re-copied.
+    let p = repo.progress_spinner(&format!("verifying {file_type:?} files..."));
+    let mut common = BTreeSet::new();
+    let mut damaged_hot: Vec<Id> = Vec::new(); // hot damaged -> copy cold->hot
+    for id in hot_files.keys() {
+        if !cold_files.contains_key(id) || !is_relevant(id) {
+            continue; // not in cold, or not relevant -> presence split below
+        }
+        if side_is_healthy(repo_hot, file_type, id)? {
+            _ = common.insert(*id); // hot healthy -> source for cold
+        } else {
+            warn!(
+                "content mismatch: type {file_type:?}, id: {id} (hot tier); refreshing hot from cold"
+            );
+            damaged_hot.push(*id);
+        }
+    }
+    p.finish();
+
+    // ids whose HOT copy is content-damaged: they exist on both tiers, so the
+    // presence-based `retain` below would otherwise list them on BOTH sides and
+    // copy them in both directions (corrupting the healthy cold tier). Exclude
+    // them from `retain` and route them solely to the cold->hot copy.
+    let damaged_hot: BTreeSet<Id> = damaged_hot.into_iter().collect();
+    let is_damaged_hot = |id: &Id| damaged_hot.contains(id);
 
     let retain = |files: BTreeMap<_, _>| {
         let mut retain_size: u64 = 0;
         let only: Vec<_> = files
             .into_iter()
-            .filter(|(id, _)| !common.contains(id) && is_relevant(id))
+            .filter(|(id, _)| {
+                !common.contains(id) && !is_damaged_hot(id) && is_relevant(id)
+            })
             .map(|(id, size)| {
                 retain_size += u64::from(size);
                 id
@@ -175,7 +215,29 @@ pub(crate) fn get_missing_files<S>(
         (only, retain_size)
     };
 
-    let (cold_only, cold_only_size) = retain(cold_files);
+    let (cold_only, cold_only_size) = retain(cold_files.clone());
     let (hot_only, hot_only_size) = retain(hot_files);
-    Ok((cold_only, cold_only_size, hot_only, hot_only_size))
+
+    // hot-tier damage is refreshed cold->hot, so those ids join the *cold_only*
+    // list (return slot 1 = the caller's `missing_hot`, copied cold->hot).
+    let mut cold_missing = cold_only;
+    let mut cold_size = cold_only_size;
+    for id in damaged_hot {
+        cold_missing.push(id);
+        cold_size += u64::from(cold_files.get(&id).copied().unwrap_or(0));
+    }
+    let hot_missing = hot_only;
+    let hot_size = hot_only_size;
+    Ok((cold_missing, cold_size, hot_missing, hot_size))
+}
+
+/// Whether the bytes stored on one side hash to the file's id (content-addressed
+/// health check): the side whose stored bytes hash to `id` holds the healthy copy.
+fn side_is_healthy(
+    be: &std::sync::Arc<dyn WriteBackend>,
+    file_type: FileType,
+    id: &Id,
+) -> RusticResult<bool> {
+    let data = be.read_full(file_type, id)?;
+    Ok(hash(&data) == *id)
 }
